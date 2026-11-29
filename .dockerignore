@@ -5,10 +5,22 @@ __pycache__/
 *.pyo
 .git/
 .github/
+.wrangler/
+.impeccable/
 *.egg-info/
 gamdl.egg-info/
+gamdl-3.9.1/
+gamdl_temp_*/
 Apple Music/
-cookies.txt
+android/
+bin/
+docs/
+scratch/
+cloudflared.exe
+*.pem
+*.log
+*.txt
+!server/requirements.txt
 *.md
 *.bat
 .python-version

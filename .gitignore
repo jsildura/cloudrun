@@ -9,6 +9,7 @@ __pycache__
 !Dockerfile
 !docker-compose.yml
 !cloudrun.yaml
+!modal_app.py
 !deploy.sh
 !Start_Tunnel.bat
 !Start_Server.bat
