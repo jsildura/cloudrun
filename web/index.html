@@ -400,6 +400,17 @@
                         <span class="help-text">If an experimental codec fails, automatically retry with the
                             selected stable codec.</span>
                     </div>
+                    <div class="field">
+                        <label for="cfg-verify-integrity">Audio Integrity Check</label>
+                        <select class="select-input" id="cfg-verify-integrity">
+                            <option value="wrapper">Deep Verify — Wrapper / Lossless &amp; Atmos (Recommended)</option>
+                            <option value="always">Deep Verify — All Codecs</option>
+                            <option value="fast">Fast Check — Container &amp; Duration Only</option>
+                            <option value="off">Disabled</option>
+                        </select>
+                        <span class="help-text">Checks container headers, duration, and audio frames after downloading
+                            and deletes corrupt files before retrying or falling back.</span>
+                    </div>
                     <div class="field-row" style="margin-bottom: 12px;">
                         <label class="checkbox-label" title="Enable to use wrapper for DRM decryption">
                             <input type="checkbox" id="cfg-use-wrapper">

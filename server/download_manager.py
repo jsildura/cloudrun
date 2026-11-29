@@ -52,6 +52,7 @@ from gamdl.downloader.constants import (
 )
 from gamdl.utils import GamdlError
 
+from .audio_verifier import IntegrityVerificationError, verify_media_file
 from .config import ServerConfig
 from .models import DownloadJob, DownloadStage, PreviewResponse, PreviewTrack, TrackProgress
 
@@ -329,6 +330,342 @@ class DownloadManager:
             uploaded_video_downloader=uploaded_video_downloader,
         )
         return downloader
+
+        # Verify & finalize each track cleanly
+    def _extract_item_media_context(self, download_item) -> tuple[int | None, bool]:
+        """Return (expected_duration_ms, is_video) from a DownloadItem."""
+        meta = getattr(download_item, "media_metadata", None) or {}
+        attrs = meta.get("attributes") or {}
+        raw_dur = attrs.get("durationInMillis")
+        try:
+            dur_ms = int(raw_dur) if raw_dur else None
+        except (TypeError, ValueError):
+            dur_ms = None
+        is_video = meta.get("type") in ("music-videos", "uploaded-videos")
+        return dur_ms, is_video
+
+    async def _verify_cached_track(
+        self,
+        media_path: Path,
+        download_item,
+        config: ServerConfig,
+        effective_codec: str | None = None,
+    ):
+        """Run fast Tier 1 integrity check before reusing an existing cached track.
+        Deletes the file if it fails verification so the caller can re-download cleanly.
+        """
+        expected_ms, is_video = self._extract_item_media_context(download_item)
+        res = await verify_media_file(
+            media_path,
+            mode=config.verify_integrity,
+            effective_codec=None if is_video else (effective_codec or config.song_codec),
+            use_wrapper=config.use_wrapper,
+            expected_duration_ms=expected_ms,
+            is_video=is_video,
+            ffmpeg_path=config.ffmpeg_path,
+            force_fast_only=True,
+        )
+        if not res.ok:
+            logger.warning(
+                "Cached track %s failed integrity check (%s) — removing",
+                media_path,
+                res.error_reason,
+            )
+            media_path.unlink(missing_ok=True)
+        return res
+
+    def _populate_track_artifacts(
+        self,
+        job: DownloadJob,
+        track_index: int,
+        job_id: str,
+        output_path: str | Path | None,
+        download_item,
+        config: ServerConfig,
+        audio_spec: str | None = None,
+        verified: bool = False,
+    ) -> None:
+        """Attach file path, relative path, lyrics, cover, and optional cloud upload to TrackProgress."""
+        track = job.tracks[track_index]
+        out_p = Path(output_path) if output_path else None
+        track.file_path = str(out_p) if out_p else None
+        track.verified = verified
+        track.audio_spec = audio_spec
+        track.stage_detail = None
+        track.error_message = None
+
+        if out_p:
+            try:
+                temp_dir = self._job_temp_dirs.get(job_id)
+                if temp_dir:
+                    track.relative_path = str(
+                        out_p.resolve().relative_to(Path(temp_dir).resolve())
+                    )
+            except ValueError:
+                pass
+
+        lyrics_raw = getattr(download_item, "synced_lyrics_path", None)
+        if lyrics_raw:
+            lyrics_path = Path(lyrics_raw)
+            if lyrics_path.exists():
+                track.synced_lyrics_file_path = str(lyrics_path)
+
+        cover_raw = getattr(download_item, "cover_path", None)
+        if cover_raw:
+            cover_path = Path(cover_raw)
+            if cover_path.exists():
+                track.cover_file_path = str(cover_path)
+
+        if config.cloud_mode and self._storage and self._current_token and out_p and out_p.exists():
+            object_key = self._storage.object_key(
+                user_token=self._current_token,
+                job_id=job_id,
+                filename=out_p.name,
+            )
+            self._storage.upload_file(out_p, object_key)
+            track.download_url = self._storage.get_signed_url(object_key)
+            out_p.unlink(missing_ok=True)
+
+        track.stage = DownloadStage.DONE
+
+    async def _verify_and_finalize_track(
+        self,
+        job: DownloadJob,
+        track_index: int,
+        result_item,
+        download_item,
+        config: ServerConfig,
+        job_id: str,
+        effective_codec: str | None = None,
+    ) -> None:
+        """Verify downloaded audio/video stream integrity before finalizing and uploading."""
+        track = job.tracks[track_index]
+        output_path = getattr(result_item, "final_path", None)
+
+        if output_path and not config.synced_lyrics_only:
+            out_p = Path(output_path)
+            if config.verify_integrity != "off":
+                track.stage = DownloadStage.VERIFYING
+                track.stage_detail = "Checking audio stream…"
+                await self._broadcast_job(job)
+
+            expected_ms, is_video = self._extract_item_media_context(download_item)
+            res = await verify_media_file(
+                out_p,
+                mode=config.verify_integrity,
+                effective_codec=None if is_video else (effective_codec or config.song_codec),
+                use_wrapper=config.use_wrapper,
+                expected_duration_ms=expected_ms,
+                is_video=is_video,
+                ffmpeg_path=config.ffmpeg_path,
+                check_silence=config.verify_silence,
+            )
+            if not res.ok:
+                out_p.unlink(missing_ok=True)
+                track.file_path = None
+                track.verified = False
+                track.audio_spec = None
+                raise IntegrityVerificationError(
+                    f"Verification failed: {res.error_reason}"
+                )
+
+            self._populate_track_artifacts(
+                job=job,
+                track_index=track_index,
+                job_id=job_id,
+                output_path=out_p,
+                download_item=result_item,
+                config=config,
+                audio_spec=res.audio_spec,
+                verified=res.tier_run in ("fast", "deep"),
+            )
+            logger.info(
+                "Track %d/%d done: file_path=%s verified=%s spec=%s",
+                track_index + 1,
+                len(job.tracks),
+                out_p,
+                track.verified,
+                track.audio_spec,
+            )
+        else:
+            self._populate_track_artifacts(
+                job=job,
+                track_index=track_index,
+                job_id=job_id,
+                output_path=output_path,
+                download_item=result_item,
+                config=config,
+            )
+            if not output_path:
+                logger.warning(
+                    "Track %d/%d done with no audio final_path (synced_lyrics_only=%s)",
+                    track_index + 1,
+                    len(job.tracks),
+                    config.synced_lyrics_only,
+                )
+
+    async def _download_single_track_with_retries(
+        self,
+        job: DownloadJob,
+        track_index: int,
+        download_item,
+        download_queue: list,
+        downloader: AppleMusicDownloader,
+        config: ServerConfig,
+        job_id: str,
+        log_prefix: str = "Track",
+    ) -> None:
+        """Execute a single track download with cache check, stream verification, retries, and fallback."""
+        track = job.tracks[track_index]
+
+        # Pre-check if valid track already exists on disk (resumed collections)
+        final_p = Path(download_item.final_path) if getattr(download_item, "final_path", None) else None
+        if final_p and final_p.exists() and final_p.stat().st_size > 1024:
+            cached_res = await self._verify_cached_track(final_p, download_item, config)
+            if cached_res.ok:
+                logger.info(
+                    "%s %d/%d already exists on disk (%d bytes): %s — reusing file",
+                    log_prefix, track_index + 1, len(download_queue), final_p.stat().st_size, final_p,
+                )
+                self._populate_track_artifacts(
+                    job=job,
+                    track_index=track_index,
+                    job_id=job_id,
+                    output_path=final_p,
+                    download_item=download_item,
+                    config=config,
+                    audio_spec=cached_res.audio_spec,
+                    verified=cached_res.tier_run in ("fast", "deep"),
+                )
+                job.last_active_time = time.time()
+                await self._broadcast_job(job)
+                return
+
+        track.stage = DownloadStage.DOWNLOADING
+        track.error_message = None
+        await self._broadcast_job(job)
+
+        max_retries = 3
+        retry_delays = [10, 30, 60]
+        _used_fallback = False
+        _integrity_retried = False
+        _cleared_corrupt_cache = False
+        on_progress = self._make_progress_handler(job, track_index)
+
+        for attempt in range(max_retries + 1):
+            job.last_active_time = time.time()
+            try:
+                result_item = await downloader.download(download_item, on_progress=on_progress)
+                await self._verify_and_finalize_track(
+                    job=job,
+                    track_index=track_index,
+                    result_item=result_item,
+                    download_item=download_item,
+                    config=config,
+                    job_id=job_id,
+                )
+                return
+            except MediaFileExists as e:
+                media_p = Path(e.media_path)
+                cached_res = await self._verify_cached_track(media_p, download_item, config)
+                if cached_res.ok:
+                    logger.info(
+                        "%s %d/%d file already exists: %s — reusing file",
+                        log_prefix, track_index + 1, len(download_queue), e.media_path,
+                    )
+                    self._populate_track_artifacts(
+                        job=job,
+                        track_index=track_index,
+                        job_id=job_id,
+                        output_path=media_p,
+                        download_item=download_item,
+                        config=config,
+                        audio_spec=cached_res.audio_spec,
+                        verified=cached_res.tier_run in ("fast", "deep"),
+                    )
+                    return
+                if not _cleared_corrupt_cache:
+                    _cleared_corrupt_cache = True
+                    continue
+                track.stage = DownloadStage.ERROR
+                track.error_message = f"Cached track verification failed: {cached_res.error_reason}"
+                return
+            except IntegrityVerificationError as e:
+                error_msg = str(e)
+                if not _integrity_retried:
+                    _integrity_retried = True
+                    logger.warning("%s %d %s — retrying download once", log_prefix, track_index + 1, error_msg)
+                    track.stage = DownloadStage.DOWNLOADING
+                    track.error_message = f"{error_msg}, re-downloading..."
+                    await self._broadcast_job(job)
+                    await asyncio.sleep(2)
+                    track.error_message = None
+                    continue
+
+                if (
+                    not _used_fallback
+                    and config.codec_fallback
+                    and config.song_codec not in ("aac-legacy", "aac-he-legacy")
+                ):
+                    _used_fallback = True
+                    fallback_item = await self._execute_codec_fallback(
+                        job=job,
+                        track_index=track_index,
+                        download_item=download_item,
+                        config=config,
+                        job_id=job_id,
+                    )
+                    if fallback_item:
+                        download_queue[track_index] = fallback_item
+                        return
+
+                track.stage = DownloadStage.ERROR
+                track.stage_detail = None
+                track.error_message = error_msg
+                logger.warning("%s %d failed verification: %s", log_prefix, track_index + 1, error_msg)
+                return
+            except (GamdlError, Exception) as e:
+                error_msg = str(e)
+                is_rate_limit = "429" in error_msg
+                is_conn_error = isinstance(e, (ConnectionResetError, ConnectionError, TimeoutError, OSError)) or isinstance(
+                    getattr(e, "__cause__", None),
+                    (ConnectionResetError, ConnectionError, TimeoutError, OSError),
+                )
+                if (is_rate_limit or is_conn_error) and attempt < max_retries:
+                    delay = retry_delays[attempt] if is_rate_limit else [2, 5, 10][attempt]
+                    reason = "Rate limited" if is_rate_limit else "Connection error"
+                    logger.warning(
+                        "%s on track %d, retrying in %ds (attempt %d/%d)",
+                        reason, track_index + 1, delay, attempt + 1, max_retries,
+                    )
+                    track.error_message = f"{reason}, retrying in {delay}s..."
+                    await self._broadcast_job(job)
+                    await asyncio.sleep(delay)
+                    track.error_message = None
+                    continue
+
+                if (
+                    not _used_fallback
+                    and config.codec_fallback
+                    and config.song_codec not in ("aac-legacy", "aac-he-legacy")
+                ):
+                    _used_fallback = True
+                    fallback_item = await self._execute_codec_fallback(
+                        job=job,
+                        track_index=track_index,
+                        download_item=download_item,
+                        config=config,
+                        job_id=job_id,
+                    )
+                    if fallback_item:
+                        download_queue[track_index] = fallback_item
+                        return
+
+                track.stage = DownloadStage.ERROR
+                track.stage_detail = None
+                track.error_message = error_msg
+                logger.warning("%s %d failed: %s", log_prefix, track_index + 1, e)
+                return
 
     def _is_collection_url(self, url: str) -> bool:
         """Return True if *url* points to an album or playlist (not a single song/video)."""
@@ -1155,173 +1492,26 @@ class DownloadManager:
 
                 job.last_active_time = time.time()
 
-                # --- TRACK RESUMPTION PRE-CHECK ---
-                # If track was already downloaded to disk previously (e.g. from an earlier cancelled run),
-                # reuse it immediately and do not download again.
-                final_p = Path(download_item.final_path) if getattr(download_item, "final_path", None) else None
-                if final_p and final_p.exists() and final_p.stat().st_size > 1024:
-                    logger.info(
-                        "Track %d/%d already exists on disk (%d bytes): %s — reusing file",
-                        i + 1, len(download_queue), final_p.stat().st_size, final_p,
-                    )
-                    job.current_track = i + 1
-                    job.tracks[i].stage = DownloadStage.DONE
-                    job.tracks[i].file_path = str(final_p)
-                    try:
-                        temp_dir = self._job_temp_dirs.get(job_id)
-                        if temp_dir:
-                            job.tracks[i].relative_path = str(
-                                final_p.resolve().relative_to(Path(temp_dir).resolve())
-                            )
-                    except ValueError:
-                        pass
-
-                    # Check for existing synced lyrics and cover files
-                    if getattr(download_item, "synced_lyrics_path", None):
-                        lyrics_path = Path(download_item.synced_lyrics_path)
-                        if lyrics_path.exists():
-                            job.tracks[i].synced_lyrics_file_path = str(lyrics_path)
-                    if getattr(download_item, "cover_path", None):
-                        cover_path = Path(download_item.cover_path)
-                        if cover_path.exists():
-                            job.tracks[i].cover_file_path = str(cover_path)
-
-                    await self._broadcast_job(job)
-                    continue
-
                 # Rate-limit delay before each track (except the first) with micro-jitter
-                if i > 0 and config.rate_limit_delay > 0:
+                final_p = Path(download_item.final_path) if getattr(download_item, "final_path", None) else None
+                already_cached = bool(final_p and final_p.exists() and final_p.stat().st_size > 1024)
+                if not already_cached and i > 0 and config.rate_limit_delay > 0:
                     delay = self._get_jittered_delay(config.rate_limit_delay)
                     if delay > 0:
                         logger.debug("Inter-track delay: %.2fs (base: %.1fs)", delay, config.rate_limit_delay)
                         await asyncio.sleep(delay)
 
                 job.current_track = i + 1
-                job.tracks[i].stage = DownloadStage.DOWNLOADING
-                await self._broadcast_job(job)
-
-                # Retry with backoff for rate limiting (429)
-                max_retries = 3
-                retry_delays = [10, 30, 60]  # seconds
-                success = False
-                _used_fallback = False  # track whether we already tried the fallback
-                on_progress = self._make_progress_handler(job, i)
-
-                for attempt in range(max_retries + 1):
-                    job.last_active_time = time.time()
-                    try:
-                        result_item = await downloader.download(download_item, on_progress=on_progress)
-                        job.tracks[i].stage = DownloadStage.DONE
-                        job.tracks[i].stage_detail = None
-                        if hasattr(result_item, 'final_path') and result_item.final_path:
-                            job.tracks[i].file_path = str(result_item.final_path)
-                            # Compute relative path from job temp dir for ZIP folder structure
-                            try:
-                                temp_dir = self._job_temp_dirs.get(job_id)
-                                if temp_dir:
-                                    job.tracks[i].relative_path = str(
-                                        Path(result_item.final_path).resolve().relative_to(
-                                            Path(temp_dir).resolve()
-                                        )
-                                    )
-                            except ValueError:
-                                pass
-                            file_exists = Path(result_item.final_path).exists()
-                            logger.info(
-                                "Track %d/%d done: file_path=%s exists=%s",
-                                i + 1, len(download_queue),
-                                result_item.final_path, file_exists,
-                            )
-                            # Track synced lyrics file if it was saved
-                            if hasattr(result_item, 'synced_lyrics_path') and result_item.synced_lyrics_path:
-                                lyrics_path = Path(result_item.synced_lyrics_path)
-                                if lyrics_path.exists():
-                                    job.tracks[i].synced_lyrics_file_path = str(lyrics_path)
-                                    logger.info(
-                                        "Track %d/%d lyrics file: %s",
-                                        i + 1, len(download_queue), lyrics_path,
-                                    )
-                            # Track cover file if it was saved
-                            if hasattr(result_item, 'cover_path') and result_item.cover_path:
-                                cover_path = Path(result_item.cover_path)
-                                if cover_path.exists():
-                                    job.tracks[i].cover_file_path = str(cover_path)
-                                    logger.info(
-                                        "Track %d/%d cover file: %s",
-                                        i + 1, len(download_queue), cover_path,
-                                    )
-                            # Cloud mode: upload to R2, generate signed URL, clean up local
-                            if config.cloud_mode and self._storage and self._current_token:
-                                output_path = result_item.final_path
-                                object_key = self._storage.object_key(
-                                    user_token=self._current_token,
-                                    job_id=job_id,
-                                    filename=Path(output_path).name,
-                                )
-                                self._storage.upload_file(output_path, object_key)
-                                job.tracks[i].download_url = self._storage.get_signed_url(object_key)
-                                Path(output_path).unlink(missing_ok=True)
-                        else:
-                            logger.warning(
-                                "Track %d/%d done but no final_path on result item",
-                                i + 1, len(download_queue),
-                            )
-                    except MediaFileExists as e:
-                        logger.info("Track %d/%d file already exists: %s — reusing file", i + 1, len(download_queue), e.media_path)
-                        job.tracks[i].stage = DownloadStage.DONE
-                        job.tracks[i].file_path = str(e.media_path)
-                        try:
-                            temp_dir = self._job_temp_dirs.get(job_id)
-                            if temp_dir:
-                                job.tracks[i].relative_path = str(
-                                    Path(e.media_path).resolve().relative_to(Path(temp_dir).resolve())
-                                )
-                        except ValueError:
-                            pass
-                        success = True
-                        break
-                    except (GamdlError, Exception) as e:
-                        error_msg = str(e)
-                        # Retry on rate-limit (429) or transient connection errors
-                        is_rate_limit = "429" in error_msg
-                        is_conn_error = isinstance(e, (ConnectionResetError, ConnectionError, TimeoutError, OSError)) or isinstance(getattr(e, '__cause__', None), (ConnectionResetError, ConnectionError, TimeoutError, OSError))
-                        if (is_rate_limit or is_conn_error) and attempt < max_retries:
-                            delay = retry_delays[attempt] if is_rate_limit else [2, 5, 10][attempt]
-                            reason = "Rate limited" if is_rate_limit else "Connection error"
-                            logger.warning(
-                                f"{reason} on track {i+1}, retrying in {delay}s "
-                                f"(attempt {attempt+1}/{max_retries})"
-                            )
-                            job.tracks[i].error_message = f"{reason}, retrying in {delay}s..."
-                            await self._broadcast_job(job)
-                            await asyncio.sleep(delay)
-                            job.tracks[i].error_message = None
-                            continue
-
-                        # ── Codec fallback: try once with the fallback codec ──
-                        if (
-                            not _used_fallback
-                            and config.codec_fallback
-                            and config.song_codec not in ("aac-legacy", "aac-he-legacy")
-                        ):
-                            _used_fallback = True
-                            fallback_item = await self._execute_codec_fallback(
-                                job=job,
-                                track_index=i,
-                                download_item=download_item,
-                                config=config,
-                                job_id=job_id,
-                            )
-                            if fallback_item:
-                                success = True
-                                download_queue[i] = fallback_item
-                                break
-
-                        job.tracks[i].stage = DownloadStage.ERROR
-                        job.tracks[i].error_message = error_msg
-                        logger.warning("Track %d failed: %s", i + 1, e)
-                        break
-
+                await self._download_single_track_with_retries(
+                    job=job,
+                    track_index=i,
+                    download_item=download_item,
+                    download_queue=download_queue,
+                    downloader=downloader,
+                    config=config,
+                    job_id=job_id,
+                    log_prefix="Track",
+                )
                 await self._broadcast_job(job)
                 _trim_memory()
 
@@ -1442,48 +1632,40 @@ class DownloadManager:
                     on_progress=self._make_progress_handler(job, track_index),
                 )
             except MediaFileExists as e:
-                logger.info(
-                    "Codec fallback: track %d file already exists: %s — reusing file",
-                    track_index + 1, e.media_path,
+                media_p = Path(e.media_path)
+                cached_res = await self._verify_cached_track(
+                    media_p, fallback_item, fallback_cfg, effective_codec=fallback_cfg.song_codec
                 )
-                result_item = fallback_item
-                result_item.final_path = e.media_path
-
-            track.stage = DownloadStage.DONE
-            track.stage_detail = None
-            track.error_message = None
-
-            if hasattr(result_item, "final_path") and result_item.final_path:
-                track.file_path = str(result_item.final_path)
-                try:
-                    temp_dir = self._job_temp_dirs.get(job_id)
-                    if temp_dir:
-                        track.relative_path = str(
-                            Path(result_item.final_path).resolve().relative_to(Path(temp_dir).resolve())
-                        )
-                except ValueError:
-                    pass
-
-                if hasattr(result_item, "synced_lyrics_path") and result_item.synced_lyrics_path:
-                    lyrics_path = Path(result_item.synced_lyrics_path)
-                    if lyrics_path.exists():
-                        track.synced_lyrics_file_path = str(lyrics_path)
-
-                if hasattr(result_item, "cover_path") and result_item.cover_path:
-                    cover_path = Path(result_item.cover_path)
-                    if cover_path.exists():
-                        track.cover_file_path = str(cover_path)
-
-                if config.cloud_mode and self._storage and self._current_token:
-                    output_path = result_item.final_path
-                    object_key = self._storage.object_key(
-                        user_token=self._current_token,
-                        job_id=job_id,
-                        filename=Path(output_path).name,
+                if cached_res.ok:
+                    logger.info(
+                        "Codec fallback: track %d file already exists: %s — reusing file",
+                        track_index + 1, e.media_path,
                     )
-                    self._storage.upload_file(output_path, object_key)
-                    track.download_url = self._storage.get_signed_url(object_key)
-                    Path(output_path).unlink(missing_ok=True)
+                    self._populate_track_artifacts(
+                        job=job,
+                        track_index=track_index,
+                        job_id=job_id,
+                        output_path=media_p,
+                        download_item=fallback_item,
+                        config=fallback_cfg,
+                        audio_spec=cached_res.audio_spec,
+                        verified=cached_res.tier_run in ("fast", "deep"),
+                    )
+                    return fallback_item
+                result_item = await fallback_downloader.download(
+                    fallback_item,
+                    on_progress=self._make_progress_handler(job, track_index),
+                )
+
+            await self._verify_and_finalize_track(
+                job=job,
+                track_index=track_index,
+                result_item=result_item,
+                download_item=fallback_item,
+                config=fallback_cfg,
+                job_id=job_id,
+                effective_codec=fallback_cfg.song_codec,
+            )
 
             logger.info("Codec fallback succeeded for job %s track %d", job_id, track_index + 1)
             return fallback_item
@@ -1696,111 +1878,17 @@ class DownloadManager:
                 self._job_download_queues[job_id] = download_queue
 
             download_item = download_queue[track_index]
-
-            # Pre-check if already on disk
-            final_p = Path(download_item.final_path) if getattr(download_item, "final_path", None) else None
-            if final_p and final_p.exists() and final_p.stat().st_size > 1024:
-                logger.info("[Retry] Track %d already on disk (%d bytes): %s", track_index, final_p.stat().st_size, final_p)
-                track.stage = DownloadStage.DONE
-                track.file_path = str(final_p)
-                try:
-                    _td = self._job_temp_dirs.get(job_id)
-                    if _td:
-                        track.relative_path = str(final_p.resolve().relative_to(Path(_td).resolve()))
-                except ValueError:
-                    pass
-                if getattr(download_item, "synced_lyrics_path", None) and Path(download_item.synced_lyrics_path).exists():
-                    track.synced_lyrics_file_path = str(download_item.synced_lyrics_path)
-                if getattr(download_item, "cover_path", None) and Path(download_item.cover_path).exists():
-                    track.cover_file_path = str(download_item.cover_path)
-                job.last_active_time = time.time()
-                await self._broadcast_job(job)
-            else:
-                # Retry with backoff for rate limiting
-                max_retries = 3
-                retry_delays = [10, 30, 60]
-
-                for attempt in range(max_retries + 1):
-                    job.last_active_time = time.time()
-                    try:
-                        result_item = await downloader.download(
-                            download_item,
-                            on_progress=self._make_progress_handler(job, track_index),
-                        )
-                        track.stage = DownloadStage.DONE
-                        track.stage_detail = None
-                        if hasattr(result_item, 'final_path') and result_item.final_path:
-                            track.file_path = str(result_item.final_path)
-                            try:
-                                _td = self._job_temp_dirs.get(job_id)
-                                if _td:
-                                    track.relative_path = str(
-                                        Path(result_item.final_path).resolve().relative_to(Path(_td).resolve())
-                                    )
-                            except ValueError:
-                                pass
-                            # Track synced lyrics file if it was saved
-                            if hasattr(result_item, 'synced_lyrics_path') and result_item.synced_lyrics_path:
-                                lyrics_path = Path(result_item.synced_lyrics_path)
-                                if lyrics_path.exists():
-                                    track.synced_lyrics_file_path = str(lyrics_path)
-                            # Track cover file if it was saved
-                            if hasattr(result_item, 'cover_path') and result_item.cover_path:
-                                cover_path = Path(result_item.cover_path)
-                                if cover_path.exists():
-                                    track.cover_file_path = str(cover_path)
-                            # Cloud mode: upload to R2, generate signed URL, clean up local
-                            cfg = self._job_configs.get(job_id)
-                            if cfg and cfg.cloud_mode and self._storage and self._current_token:
-                                output_path = result_item.final_path
-                                object_key = self._storage.object_key(
-                                    user_token=self._current_token,
-                                    job_id=job_id,
-                                    filename=Path(output_path).name,
-                                    )
-                                self._storage.upload_file(output_path, object_key)
-                                track.download_url = self._storage.get_signed_url(object_key)
-                                Path(output_path).unlink(missing_ok=True)
-                        break
-                    except MediaFileExists as e:
-                        logger.info("[Retry] Track %d MediaFileExists: %s", track_index, e.media_path)
-                        track.stage = DownloadStage.DONE
-                        track.file_path = str(e.media_path)
-                        try:
-                            _td = self._job_temp_dirs.get(job_id)
-                            if _td:
-                                track.relative_path = str(Path(e.media_path).resolve().relative_to(Path(_td).resolve()))
-                        except ValueError:
-                            pass
-                        break
-                    except (GamdlError, Exception) as e:
-                        error_msg = str(e)
-                        if "429" in error_msg and attempt < max_retries:
-                            delay = retry_delays[attempt]
-                            track.error_message = f"Rate limited, retrying in {delay}s..."
-                            await self._broadcast_job(job)
-                            await asyncio.sleep(delay)
-                            track.error_message = None
-                            continue
-
-                        # ── Codec fallback: try once with the fallback codec ──
-                        cfg = self._job_configs.get(job_id) or config
-                        if cfg.codec_fallback and cfg.song_codec not in ("aac-legacy", "aac-he-legacy"):
-                            fallback_item = await self._execute_codec_fallback(
-                                job=job,
-                                track_index=track_index,
-                                download_item=download_item,
-                                config=cfg,
-                                job_id=job_id,
-                            )
-                            if fallback_item:
-                                if download_queue and track_index < len(download_queue):
-                                    download_queue[track_index] = fallback_item
-                                break
-
-                        track.stage = DownloadStage.ERROR
-                        track.error_message = error_msg
-                        break
+            cfg = self._job_configs.get(job_id) or config
+            await self._download_single_track_with_retries(
+                job=job,
+                track_index=track_index,
+                download_item=download_item,
+                download_queue=download_queue,
+                downloader=downloader,
+                config=cfg,
+                job_id=job_id,
+                log_prefix="[Retry] Track",
+            )
 
         except Exception as e:
             track.stage = DownloadStage.ERROR
@@ -1887,115 +1975,18 @@ class DownloadManager:
                         logger.debug("Retry inter-track delay: %.2fs (base: %.1fs)", delay, config.rate_limit_delay)
                         await asyncio.sleep(delay)
 
-                track.stage = DownloadStage.DOWNLOADING
-                track.error_message = None
-                await self._broadcast_job(job)
-
                 download_item = download_queue[track_index]
-
-                # Pre-check if already on disk
-                final_p = Path(download_item.final_path) if getattr(download_item, "final_path", None) else None
-                if final_p and final_p.exists() and final_p.stat().st_size > 1024:
-                    logger.info("[RetryAll] Track %d already on disk (%d bytes): %s", track_index, final_p.stat().st_size, final_p)
-                    track.stage = DownloadStage.DONE
-                    track.file_path = str(final_p)
-                    try:
-                        _td = self._job_temp_dirs.get(job_id)
-                        if _td:
-                            track.relative_path = str(final_p.resolve().relative_to(Path(_td).resolve()))
-                    except ValueError:
-                        pass
-                    if getattr(download_item, "synced_lyrics_path", None) and Path(download_item.synced_lyrics_path).exists():
-                        track.synced_lyrics_file_path = str(download_item.synced_lyrics_path)
-                    if getattr(download_item, "cover_path", None) and Path(download_item.cover_path).exists():
-                        track.cover_file_path = str(download_item.cover_path)
-                    job.last_active_time = time.time()
-                    await self._broadcast_job(job)
-                    continue
-
-                max_retries = 3
-                retry_delays = [10, 30, 60]
-
-                for attempt in range(max_retries + 1):
-                    job.last_active_time = time.time()
-                    try:
-                        result_item = await downloader.download(
-                            download_item,
-                            on_progress=self._make_progress_handler(job, track_index),
-                        )
-                        track.stage = DownloadStage.DONE
-                        track.stage_detail = None
-                        if hasattr(result_item, 'final_path') and result_item.final_path:
-                            track.file_path = str(result_item.final_path)
-                            try:
-                                _td = self._job_temp_dirs.get(job_id)
-                                if _td:
-                                    track.relative_path = str(
-                                        Path(result_item.final_path).resolve().relative_to(Path(_td).resolve())
-                                    )
-                            except ValueError:
-                                pass
-                            # Track synced lyrics file if it was saved
-                            if hasattr(result_item, 'synced_lyrics_path') and result_item.synced_lyrics_path:
-                                lyrics_path = Path(result_item.synced_lyrics_path)
-                                if lyrics_path.exists():
-                                    track.synced_lyrics_file_path = str(lyrics_path)
-                            # Track cover file if it was saved
-                            if hasattr(result_item, 'cover_path') and result_item.cover_path:
-                                cover_path = Path(result_item.cover_path)
-                                if cover_path.exists():
-                                    track.cover_file_path = str(cover_path)
-                            # Cloud mode: upload to R2, generate signed URL, clean up local
-                            if config.cloud_mode and self._storage and self._current_token:
-                                output_path = result_item.final_path
-                                object_key = self._storage.object_key(
-                                    user_token=self._current_token,
-                                    job_id=job_id,
-                                    filename=Path(output_path).name,
-                                )
-                                self._storage.upload_file(output_path, object_key)
-                                track.download_url = self._storage.get_signed_url(object_key)
-                                Path(output_path).unlink(missing_ok=True)
-                        break
-                    except MediaFileExists as e:
-                        logger.info("[RetryAll] Track %d MediaFileExists: %s", track_index, e.media_path)
-                        track.stage = DownloadStage.DONE
-                        track.file_path = str(e.media_path)
-                        try:
-                            _td = self._job_temp_dirs.get(job_id)
-                            if _td:
-                                track.relative_path = str(Path(e.media_path).resolve().relative_to(Path(_td).resolve()))
-                        except ValueError:
-                            pass
-                        break
-                    except (GamdlError, Exception) as e:
-                        error_msg = str(e)
-                        if "429" in error_msg and attempt < max_retries:
-                            delay = retry_delays[attempt]
-                            track.error_message = f"Rate limited, retrying in {delay}s..."
-                            await self._broadcast_job(job)
-                            await asyncio.sleep(delay)
-                            track.error_message = None
-                            continue
-
-                        # ── Codec fallback: try once with the fallback codec ──
-                        if config.codec_fallback and config.song_codec not in ("aac-legacy", "aac-he-legacy"):
-                            fallback_item = await self._execute_codec_fallback(
-                                job=job,
-                                track_index=track_index,
-                                download_item=download_item,
-                                config=config,
-                                job_id=job_id,
-                            )
-                            if fallback_item:
-                                if download_queue and track_index < len(download_queue):
-                                    download_queue[track_index] = fallback_item
-                                break
-
-                        track.stage = DownloadStage.ERROR
-                        track.error_message = error_msg
-                        break
-
+                cfg = self._job_configs.get(job_id) or config
+                await self._download_single_track_with_retries(
+                    job=job,
+                    track_index=track_index,
+                    download_item=download_item,
+                    download_queue=download_queue,
+                    downloader=downloader,
+                    config=cfg,
+                    job_id=job_id,
+                    log_prefix="[RetryAll] Track",
+                )
                 await self._broadcast_job(job)
 
         except Exception as e:

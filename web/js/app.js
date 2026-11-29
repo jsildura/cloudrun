@@ -206,6 +206,7 @@
         disc_folder_enabled: true,
         disc_folder_label: 'Disc',
         codec_fallback: '',
+        verify_integrity: 'wrapper',
         compressed_album_template: '{album} - {album_artist}',
         compressed_single_template: '{title} - {album_artist}',
         compressed_playlist_template: '{playlist} - {album_artist}',
@@ -590,6 +591,7 @@
             'cfg-disc-folder-enabled': 'disc_folder_enabled',
             'cfg-disc-folder-label': 'disc_folder_label',
             'cfg-codec-fallback': 'codec_fallback',
+            'cfg-verify-integrity': 'verify_integrity',
             'cfg-compressed-album-template': 'compressed_album_template',
             'cfg-compressed-single-template': 'compressed_single_template',
             'cfg-compressed-playlist-template': 'compressed_playlist_template',
@@ -634,6 +636,7 @@
             disc_folder_enabled: $('#cfg-disc-folder-enabled')?.checked ?? true,
             disc_folder_label: $('#cfg-disc-folder-label')?.value || 'Disc',
             codec_fallback: $('#cfg-codec-fallback')?.value || '',
+            verify_integrity: $('#cfg-verify-integrity')?.value || 'wrapper',
             compressed_album_template: $('#cfg-compressed-album-template')?.value || undefined,
             compressed_single_template: $('#cfg-compressed-single-template')?.value || undefined,
             compressed_playlist_template: $('#cfg-compressed-playlist-template')?.value || undefined,
@@ -651,10 +654,10 @@
     // ── Download queue rendering ──────────────────────────────────────────
 
     // Per-track "in flight" sub-stages and their coarse progress-bar fill (%).
-    // Ordered downloading → decrypting → remuxing → tagging → done so the bar
+    // Ordered downloading → decrypting → remuxing → tagging → verifying → done so the bar
     // advances monotonically as the backend reports each sub-stage over SSE.
-    const ACTIVE_TRACK_STAGES = ['downloading', 'decrypting', 'remuxing', 'tagging'];
-    const STAGE_PROGRESS = { downloading: 25, decrypting: 55, remuxing: 75, tagging: 90, done: 100 };
+    const ACTIVE_TRACK_STAGES = ['downloading', 'decrypting', 'remuxing', 'tagging', 'verifying'];
+    const STAGE_PROGRESS = { downloading: 20, decrypting: 45, remuxing: 65, tagging: 80, verifying: 92, done: 100 };
 
     function isActiveTrackStage(stage) {
         return ACTIVE_TRACK_STAGES.includes(stage);
@@ -2250,6 +2253,7 @@
             decrypting: 'Decrypting',
             remuxing: 'Remuxing',
             tagging: 'Tagging',
+            verifying: 'Verifying',
         };
         const canMap = Array.isArray(job.selected_tracks)
             && job.selected_tracks.length === tracks.length;
@@ -2262,10 +2266,20 @@
             );
             if (!row) continue;
 
-            let label = '', cls = '';
-            if (t.stage === 'done') { label = '✓'; cls = 'done'; }
-            else if (t.stage === 'error') { label = 'Failed'; cls = 'error'; }
-            else if (labels[t.stage]) { label = labels[t.stage]; cls = 'active'; }
+            let label = '', cls = '', titleAttr = '';
+            if (t.stage === 'done') {
+                label = (t.verified && t.audio_spec) ? `✓ ${t.audio_spec}` : '✓';
+                cls = 'done';
+                titleAttr = t.verified && t.audio_spec ? `Verified stream: ${t.audio_spec}` : '';
+            } else if (t.stage === 'error') {
+                label = 'Failed';
+                cls = 'error';
+                titleAttr = t.error_message || '';
+            } else if (labels[t.stage]) {
+                label = labels[t.stage];
+                cls = 'active';
+                titleAttr = t.stage_detail || '';
+            }
 
             let badge = row.querySelector('.preview-track-status');
             if (!label) {
@@ -2282,6 +2296,7 @@
             }
             badge.textContent = label;
             badge.className = `preview-track-status ${cls}`;
+            if (titleAttr) badge.title = titleAttr; else badge.removeAttribute('title');
             row.classList.add('has-status');
         }
     }

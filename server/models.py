@@ -34,6 +34,7 @@ class DownloadStage(str, Enum):
     DECRYPTING = "decrypting"
     REMUXING = "remuxing"
     TAGGING = "tagging"
+    VERIFYING = "verifying"
     DONE = "done"
     ERROR = "error"
     CANCELLED = "cancelled"
@@ -56,6 +57,8 @@ class TrackProgress(BaseModel):
     cover_file_path: str | None = None
     relative_path: str | None = None    # path relative to job temp dir (for ZIP folder structure)
     download_url: str | None = None    # signed R2 URL for cloud mode
+    verified: bool = False
+    audio_spec: str | None = None
 
 
 class DownloadJob(BaseModel):
@@ -143,6 +146,8 @@ class ConfigUpdate(BaseModel):
     truncate: int | None = None
     song_codec: str | None = None
     codec_fallback: str | None = None
+    verify_integrity: str | None = None
+    verify_silence: bool | None = None
     synced_lyrics_format: str | None = None
     no_synced_lyrics: bool | None = None
     synced_lyrics_only: bool | None = None

@@ -63,6 +63,8 @@ class ServerConfig:
     # Song options
     song_codec: str = "aac-legacy"
     codec_fallback: str = ""  # "" = disabled, "aac-legacy" or "aac-he-legacy"
+    verify_integrity: str = "wrapper"  # "off" | "fast" | "wrapper" | "always"
+    verify_silence: bool = False
     synced_lyrics_format: str = "lrc"
     no_synced_lyrics: bool = False
     synced_lyrics_only: bool = False
@@ -126,6 +128,8 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> ServerConfig:
         config.wrapper_decrypt_ip = os.environ["WRAPPER_DECRYPT_IP"]
     if os.environ.get("RESERVE_COOKIES_PASSCODE"):
         config.reserve_cookies_passcode = os.environ["RESERVE_COOKIES_PASSCODE"]
+    if os.environ.get("VERIFY_INTEGRITY"):
+        config.verify_integrity = os.environ["VERIFY_INTEGRITY"]
 
     return config
 
