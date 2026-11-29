@@ -118,10 +118,10 @@ def _start_wrapper() -> None:
 
 @app.function(
     image=image,
-    cpu=2.0,
-    memory=2048,           # 2 GB RAM (4x Render Free)
+    cpu=(0.125, 2.0),      # Reserve tiny 0.125 core idle baseline; burst up to 2.0 cores during downloads
+    memory=(256, 2048),    # Reserve 256 MiB idle baseline; burst up to 2 GiB during downloads
     max_containers=1,      # Keep in-memory download jobs & SSE streams on one container
-    scaledown_window=300,  # Stay warm 5 min after last request, then scale to $0
+    scaledown_window=60,   # Scale down to $0 just 60s after last request
     timeout=900,           # Allow up to 15 min for large album/video downloads
     volumes={"/root/.gamdl": data_volume},
     secrets=_SECRETS,

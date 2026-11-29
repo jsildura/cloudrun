@@ -166,6 +166,11 @@ class EventStream {
         }
     }
 
+    /** Whether the main SSE stream is currently open/connecting. */
+    isConnected() {
+        return Boolean(this._mainAbortController && !this._isDisconnected);
+    }
+
     /** Disconnect and clean up. */
     disconnect() {
         this._isDisconnected = true;

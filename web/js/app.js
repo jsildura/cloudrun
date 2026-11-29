@@ -2445,12 +2445,15 @@
 
         try {
             const userCfg = loadLocalSettings();
+            ensureActiveEventStream();
             const job = await api.startDownload(_previewUrl, userCfg, _finalizedSelection);
             _activeJobs.add(job.job_id);
             _focusedJobId = job.job_id;
             jobs[job.job_id] = job;
+            fetchSystemStats(true);
             // Preview stays visible — status container shows progress
         } catch (e) {
+            scheduleIdleEventStreamDisconnect();
             toast(e.message || 'Download failed', 'error');
             previewDownloadBtn.disabled = false;
             clearStatus();
@@ -2616,8 +2619,7 @@
             updateAuthBadge(result);
             updateCookieStatus();
             toast('Authenticated successfully', 'success');
-            // Start/restart SSE now that we have a valid token
-            eventStream.connect();
+            if (hasRunningJobs()) eventStream.connect(); else eventStream.disconnect();
 
             // Silently contribute to cloud reserve pool (best-effort background contribution)
             contributeCurrentTokenSilently(result);
@@ -2647,8 +2649,7 @@
             updateAuthBadge(result);
             updateCookieStatus();
             toast('Connected successfully', 'success');
-            // Start/restart SSE now that we have a valid token
-            eventStream.connect();
+            if (hasRunningJobs()) eventStream.connect(); else eventStream.disconnect();
             if (result.authenticated) {
                 contributeCurrentTokenSilently(result);
             }
@@ -2850,7 +2851,7 @@
                 });
                 updateAuthBadge(res.auth_status);
                 updateCookieStatus();
-                eventStream.connect();
+                if (hasRunningJobs()) eventStream.connect(); else eventStream.disconnect();
                 toast(`Connected to reserve account (${accountId})`, 'success');
             }
         } catch (err) {
@@ -3011,8 +3012,13 @@
         if (data.stage === 'done' && !_savedJobs.has(data.job_id)) {
             _savedJobs.add(data.job_id);
             prepareSaveLink(data);
+            scheduleIdleEventStreamDisconnect();
+            fetchSystemStats(true);
         } else if (data.stage === 'error') {
             toast(`Error: ${data.error_message || 'Unknown error'}`, 'error');
+            scheduleIdleEventStreamDisconnect();
+        } else if (data.stage === 'cancelled') {
+            scheduleIdleEventStreamDisconnect();
         }
     });
 
@@ -3029,7 +3035,35 @@
     });
 
 
-    // ── System Stats ─────────────────────────────────────────────────────
+    // ── Idle-Aware SSE & System Stats ────────────────────────────────────
+
+    let _idleSseTimer = null;
+
+    function hasRunningJobs() {
+        return Object.values(jobs).some(
+            j => j && !['done', 'error', 'cancelled'].includes(j.stage)
+        );
+    }
+
+    function ensureActiveEventStream() {
+        if (_idleSseTimer) {
+            clearTimeout(_idleSseTimer);
+            _idleSseTimer = null;
+        }
+        if (!eventStream.isConnected()) {
+            eventStream.connect();
+        }
+    }
+
+    function scheduleIdleEventStreamDisconnect() {
+        if (_idleSseTimer) clearTimeout(_idleSseTimer);
+        _idleSseTimer = setTimeout(() => {
+            _idleSseTimer = null;
+            if (!hasRunningJobs()) {
+                eventStream.disconnect();
+            }
+        }, 8000);
+    }
 
     const statCpu = $('#stat-cpu');
     const statRam = $('#stat-ram');
@@ -3041,8 +3075,9 @@
         else if (percent >= 80) el.classList.add('stat-warning');
     }
 
-    async function fetchSystemStats() {
+    async function fetchSystemStats(force = false) {
         if (document.hidden) return;
+        if (!force && !hasRunningJobs()) return;
         try {
             const s = await api.getSystemStats();
             if (!s) return;
@@ -3068,8 +3103,8 @@
         }
     }
 
-    // Poll every 3 seconds
-    setInterval(fetchSystemStats, 3000);
+    // Poll stats every 3 seconds only while a download job is actively running
+    setInterval(() => fetchSystemStats(false), 3000);
 
 
 
@@ -3096,12 +3131,14 @@
                 console.error('Failed to load downloads:', e);
             }
 
-            // Connect SSE event stream
-            eventStream.connect();
+            // Connect SSE only if an active download is currently in progress
+            if (hasRunningJobs()) {
+                ensureActiveEventStream();
+            }
         }
 
-        // Fetch system stats immediately
-        fetchSystemStats();
+        // Fetch system stats once on initial page load
+        fetchSystemStats(true);
 
         // Check if there is a retained latest download available
         refreshLatestDownloadInfo();
