@@ -196,3 +196,19 @@ class ReserveUnlockResponse(BaseModel):
 class ReserveConnectResponse(BaseModel):
     token: str
     auth_status: AuthStatus
+
+
+# ── Wrapper Authentication ────────────────────────────────────────────────────
+
+class WrapperLoginRequest(BaseModel):
+    apple_id: str
+    password: str
+
+
+class Wrapper2FARequest(BaseModel):
+    code: str
+
+
+class WrapperAuthResponse(BaseModel):
+    status: str  # "ok" | "needs_2fa" | "error"
+    message: str

@@ -15,6 +15,7 @@ import psutil
 psutil.cpu_percent()  # warm-up: first call always returns 0, prime for next calls
 from dataclasses import asdict
 import os
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -37,6 +38,9 @@ from .models import (
     ReserveContributeResponse,
     ReserveUnlockRequest,
     ReserveUnlockResponse,
+    Wrapper2FARequest,
+    WrapperAuthResponse,
+    WrapperLoginRequest,
 )
 from .reserve_cookies import ReserveCookiesManager
 from .storage import CloudStorage
@@ -919,6 +923,368 @@ async def wrapper_status(request: Request) -> dict:
 
 _last_wrapper_restart: float = 0.0
 _WRAPPER_RESTART_COOLDOWN = 60  # Reduced cooldown to 60s for better user experience
+_wrapper_login_in_progress: float = 0.0
+_wrapper_login_proc = None
+
+
+def _kill_wrapper_processes() -> None:
+    """Terminate any running wrapper / proot / main processes cleanly."""
+    try:
+        current_pid = os.getpid()
+        for p in psutil.process_iter(["pid", "name", "exe", "cmdline"]):
+            try:
+                if p.pid == current_pid:
+                    continue
+                name = (p.info.get("name") or "").lower()
+                exe = (p.info.get("exe") or "").lower()
+                cmdline = [c.lower() for c in (p.info.get("cmdline") or [])]
+                if (
+                    name in ("wrapper", "wrapper.exe", "proot", "main")
+                    or (exe and os.path.basename(exe) in ("wrapper", "wrapper.exe", "proot", "main"))
+                    or any("wrapper" in c or "proot" in c or "rootfs" in c for c in cmdline)
+                ):
+                    try:
+                        p.terminate()
+                    except Exception:
+                        pass
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+        time.sleep(0.6)
+        for p in psutil.process_iter(["pid", "name", "cmdline"]):
+            try:
+                if p.pid == current_pid:
+                    continue
+                name = (p.info.get("name") or "").lower()
+                cmdline = [c.lower() for c in (p.info.get("cmdline") or [])]
+                if (
+                    name in ("wrapper", "wrapper.exe", "proot", "main")
+                    or any("wrapper" in c or "proot" in c or "rootfs" in c for c in cmdline)
+                ):
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+    except Exception as e:
+        logger.warning("Error terminating wrapper processes: %s", e)
+
+    if hasattr(os, "waitpid") and hasattr(os, "WNOHANG"):
+        try:
+            while True:
+                pid, _ = os.waitpid(-1, os.WNOHANG)
+                if pid <= 0:
+                    break
+        except Exception:
+            pass
+
+
+def _spawn_wrapper_with_pty(cmd: list[str], cwd: str, env: dict) -> subprocess.Popen:
+    """Spawn Wrapper attached to a PTY on Unix so stdout flushes every line immediately."""
+    import subprocess
+    import threading
+
+    if sys.platform != "win32":
+        try:
+            import pty
+            master_fd, slave_fd = pty.openpty()
+            with open("/tmp/wrapper.log", "wb") as _:
+                pass
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=env,
+                start_new_session=True,
+            )
+            os.close(slave_fd)
+
+            def _drain_pty() -> None:
+                try:
+                    with open("/tmp/wrapper.log", "ab", buffering=0) as lf:
+                        while True:
+                            try:
+                                chunk = os.read(master_fd, 1024)
+                                if not chunk:
+                                    break
+                                lf.write(chunk)
+                            except OSError:
+                                break
+                finally:
+                    try:
+                        os.close(master_fd)
+                    except OSError:
+                        pass
+
+            threading.Thread(target=_drain_pty, daemon=True).start()
+            return proc
+        except Exception as e:
+            logger.debug("PTY spawn unavailable, falling back to file redirect: %s", e)
+
+    log_file = open("/tmp/wrapper.log", "w") if sys.platform != "win32" else subprocess.DEVNULL
+    return subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=log_file,
+        stderr=log_file,
+        env=env,
+        start_new_session=True if sys.platform != "win32" else False,
+    )
+
+
+def _get_wrapper_files_dirs() -> list[str]:
+    """Return active Wrapper /data/.../files directory paths (deduplicated by realpath)."""
+    candidates = [
+        "/data/data/com.apple.android.music/files",
+        "/root/.gamdl/wrapper_data/data/com.apple.android.music/files",
+        "/app/Wrapper/rootfs/data/data/com.apple.android.music/files",
+    ]
+    seen_real: set[str] = set()
+    result: list[str] = []
+    for p in candidates:
+        parent = os.path.dirname(os.path.dirname(os.path.dirname(p)))
+        if os.path.exists(parent) or p.startswith("/data"):
+            rp = os.path.realpath(p)
+            if rp not in seen_real:
+                seen_real.add(rp)
+                result.append(p)
+    return result
+
+
+def do_wrapper_login(apple_id: str, password: str) -> dict:
+    """Start Wrapper with -L apple_id:password -F and watch for 2FA prompt or readiness."""
+    import re
+    import shutil
+
+    global _wrapper_login_in_progress, _wrapper_login_proc
+
+    apple_id = apple_id.strip()
+    if not apple_id or not password:
+        return {"status": "error", "message": "Apple ID email and password are required."}
+
+    _wrapper_login_in_progress = time.time()
+    _kill_wrapper_processes()
+    time.sleep(0.4)
+
+    # Clear stale/expired FairPlay session files so the new Apple ID logs in cleanly
+    for files_dir in _get_wrapper_files_dirs():
+        try:
+            if os.path.isdir(files_dir):
+                for entry in os.listdir(files_dir):
+                    full = os.path.join(files_dir, entry)
+                    if os.path.isdir(full) and not os.path.islink(full):
+                        shutil.rmtree(full, ignore_errors=True)
+                    else:
+                        try:
+                            os.remove(full)
+                        except OSError:
+                            pass
+            else:
+                os.makedirs(files_dir, exist_ok=True)
+        except Exception as e:
+            logger.warning("Could not reset wrapper files dir %s: %s", files_dir, e)
+
+    wrapper_bin = "/app/Wrapper/wrapper"
+    if not os.path.isfile(wrapper_bin):
+        local_wrapper = os.path.join(
+            os.getcwd(), "Wrapper", "wrapper.exe" if sys.platform == "win32" else "wrapper"
+        )
+        if os.path.isfile(local_wrapper):
+            wrapper_bin = local_wrapper
+
+    wrapper_dir = os.path.dirname(os.path.abspath(wrapper_bin))
+    rootfs_main = os.path.join(wrapper_dir, "rootfs", "system", "bin", "main")
+    has_native = (
+        sys.platform != "win32"
+        and os.path.isfile("/system/bin/main")
+        and os.path.isfile("/system/bin/linker64")
+    )
+    has_proot = shutil.which("proot") is not None and os.path.isfile(rootfs_main)
+    has_wrapper = os.path.isfile(wrapper_bin)
+
+    if not has_native and not has_proot and not has_wrapper:
+        _wrapper_login_in_progress = 0.0
+        return {"status": "error", "message": "Wrapper binary is not installed on this server."}
+
+    env = os.environ.copy()
+    env["PROOT_NO_SECCOMP"] = "1"
+    env.setdefault("ANDROID_DATA", "/data")
+    env.setdefault("ANDROID_ROOT", "/system")
+
+    login_arg = f"{apple_id}:{password}"
+    if has_native:
+        cmd = ["/system/bin/main", "-L", login_arg, "-F", "-H", "0.0.0.0"]
+        run_cwd = "/"
+    elif has_proot:
+        cmd = [
+            "proot",
+            "-b", "/dev:/dev",
+            "-b", "/proc:/proc",
+            "-r", os.path.join(wrapper_dir, "rootfs"),
+            "-w", "/",
+            "/system/bin/main",
+            "-L", login_arg,
+            "-F",
+            "-H", "0.0.0.0",
+        ]
+        run_cwd = wrapper_dir
+    else:
+        cmd = [wrapper_bin, "-L", login_arg, "-F", "-H", "0.0.0.0"]
+        run_cwd = wrapper_dir
+
+    try:
+        _wrapper_login_proc = _spawn_wrapper_with_pty(cmd, run_cwd, env)
+    except Exception as e:
+        _wrapper_login_in_progress = 0.0
+        return {"status": "error", "message": f"Failed to launch Wrapper: {e}"}
+
+    for _ in range(50):
+        time.sleep(0.5)
+        if check_wrapper_healthy():
+            _wrapper_login_in_progress = 0.0
+            return {"status": "ok", "message": "Wrapper authenticated and running!"}
+
+        wlog = ""
+        if sys.platform != "win32" and os.path.isfile("/tmp/wrapper.log"):
+            try:
+                wlog = open("/tmp/wrapper.log", "r", errors="ignore").read()
+            except Exception:
+                pass
+
+        if "Enter your 2FA code" in wlog or "2FA: true" in wlog:
+            _wrapper_login_in_progress = time.time()
+            return {
+                "status": "needs_2fa",
+                "message": "Enter the 6-digit verification code sent to your Apple device.",
+            }
+
+        if "No Active Subscription" in wlog or "end lease code 3063" in wlog:
+            _wrapper_login_in_progress = 0.0
+            _kill_wrapper_processes()
+            return {
+                "status": "error",
+                "message": "Signed in, but this Apple ID does not have an active Apple Music subscription.",
+            }
+
+        # Detect wrong password / locked Apple ID (credentialHandler called a 2nd time without 2FA, or error dialog)
+        if wlog.count("credentialHandler:") >= 2 and "2FA: true" not in wlog:
+            _wrapper_login_in_progress = 0.0
+            _kill_wrapper_processes()
+            m = re.findall(r"message:\s*([^,}]+)", wlog)
+            err_msg = m[-1].strip() if m else "Incorrect Apple ID or password."
+            return {"status": "error", "message": err_msg}
+
+        if _wrapper_login_proc.poll() is not None:
+            _wrapper_login_in_progress = 0.0
+            m = re.findall(r"message:\s*([^,}]+)", wlog)
+            err_msg = m[-1].strip() if m else "Wrapper login exited unexpectedly. Check credentials."
+            return {"status": "error", "message": err_msg}
+
+    _wrapper_login_in_progress = 0.0
+    return {"status": "error", "message": "Timed out waiting for Apple authentication response."}
+
+
+def do_wrapper_submit_2fa(code: str) -> dict:
+    """Write the 6-digit 2FA code to 2fa.txt and wait for Wrapper to finish login & bind ports."""
+    import re
+
+    global _wrapper_login_in_progress, _wrapper_login_proc
+
+    clean_code = "".join(ch for ch in code.strip() if ch.isdigit())
+    if len(clean_code) != 6:
+        return {"status": "error", "message": "Please enter a valid 6-digit verification code."}
+
+    wrote_any = False
+    for files_dir in _get_wrapper_files_dirs():
+        try:
+            os.makedirs(files_dir, exist_ok=True)
+            tmp_p = os.path.join(files_dir, ".2fa.tmp")
+            dst_p = os.path.join(files_dir, "2fa.txt")
+            with open(tmp_p, "wb") as f:
+                f.write(clean_code.encode("ascii"))
+            os.replace(tmp_p, dst_p)
+            wrote_any = True
+        except Exception as e:
+            logger.warning("Could not write 2fa.txt to %s: %s", files_dir, e)
+
+    if not wrote_any:
+        return {"status": "error", "message": "Could not write 2FA code to Wrapper directory."}
+
+    cached_seen_at: float | None = None
+    for _ in range(50):
+        time.sleep(0.5)
+        if check_wrapper_healthy():
+            _wrapper_login_in_progress = 0.0
+            return {"status": "ok", "message": "Wrapper authenticated and running!"}
+
+        wlog = ""
+        if sys.platform != "win32" and os.path.isfile("/tmp/wrapper.log"):
+            try:
+                wlog = open("/tmp/wrapper.log", "r", errors="ignore").read()
+            except Exception:
+                pass
+
+        if "No Active Subscription" in wlog or "end lease code 3063" in wlog:
+            _wrapper_login_in_progress = 0.0
+            _kill_wrapper_processes()
+            return {
+                "status": "error",
+                "message": "Verified 2FA, but this Apple ID has no active Apple Music subscription.",
+            }
+
+        if "Failed to get 2FA Code in 60s" in wlog:
+            _wrapper_login_in_progress = 0.0
+            return {"status": "error", "message": "2FA code timed out (60s limit). Please sign in again."}
+
+        if "account info cached successfully" in wlog and cached_seen_at is None:
+            cached_seen_at = time.time()
+
+        # If -L cached credentials and exited (or hasn't bound ports after 4s), launch daemon mode
+        proc_exited = _wrapper_login_proc is not None and _wrapper_login_proc.poll() is not None
+        if cached_seen_at is not None and (proc_exited or time.time() - cached_seen_at > 4.0):
+            _wrapper_login_in_progress = 0.0
+            res = do_wrapper_restart()
+            if res.get("success") or check_wrapper_healthy():
+                return {"status": "ok", "message": "Wrapper authenticated and running!"}
+            return {"status": "error", "message": res.get("message", "Authenticated, but Wrapper failed to start.")}
+
+        if proc_exited and cached_seen_at is None:
+            _wrapper_login_in_progress = 0.0
+            m = re.findall(r"message:\s*([^,}]+)", wlog)
+            err_msg = m[-1].strip() if m else "2FA verification failed. Please sign in again."
+            return {"status": "error", "message": err_msg}
+
+    _wrapper_login_in_progress = 0.0
+    return {"status": "error", "message": "Timed out verifying 2FA code. Please try again."}
+
+
+@router.post("/wrapper/login", response_model=WrapperAuthResponse)
+async def wrapper_login(req: WrapperLoginRequest, request: Request) -> WrapperAuthResponse:
+    """Authenticate Wrapper with Apple ID & password (requires X-Reserve-Passcode header)."""
+    import asyncio
+
+    _check_rate_limit(request)
+    _check_reserve_passcode(request)
+    res = await asyncio.get_event_loop().run_in_executor(
+        None, do_wrapper_login, req.apple_id, req.password
+    )
+    return WrapperAuthResponse(**res)
+
+
+@router.post("/wrapper/2fa", response_model=WrapperAuthResponse)
+async def wrapper_submit_2fa(req: Wrapper2FARequest, request: Request) -> WrapperAuthResponse:
+    """Submit 6-digit Apple 2FA code to complete Wrapper login (requires X-Reserve-Passcode header)."""
+    import asyncio
+
+    _check_rate_limit(request)
+    _check_reserve_passcode(request)
+    res = await asyncio.get_event_loop().run_in_executor(
+        None, do_wrapper_submit_2fa, req.code
+    )
+    return WrapperAuthResponse(**res)
 
 
 @router.post("/wrapper/restart")

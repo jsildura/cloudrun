@@ -648,7 +648,37 @@ a:focus-visible {
     background: var(--error);
 }
 
-/* ── Wrapper Restart Button ───────────────────────────────────────────────── */
+/* ── Wrapper Actions & Auth Card ──────────────────────────────────────────── */
+.wrapper-actions-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+}
+
+.btn-auth-wrapper {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 36px;
+    padding: 0 12px;
+    background: rgba(250, 45, 72, 0.12);
+    border: 1px solid rgba(250, 45, 72, 0.35);
+    border-radius: var(--radius-sm);
+    color: var(--accent, #fa2d48);
+    font-family: var(--font);
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all var(--transition-fast);
+    -webkit-tap-highlight-color: transparent;
+}
+
+.btn-auth-wrapper:hover {
+    background: rgba(250, 45, 72, 0.22);
+    border-color: var(--accent, #fa2d48);
+}
+
 .btn-restart-wrapper {
     display: inline-flex;
     align-items: center;
@@ -665,7 +695,88 @@ a:focus-visible {
     cursor: pointer;
     transition: all var(--transition-fast);
     -webkit-tap-highlight-color: transparent;
-    margin-left: auto;
+}
+
+.wrapper-auth-card {
+    margin: 0 0 20px 0;
+    padding: 14px;
+    border-radius: var(--radius-md, 10px);
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.wrapper-auth-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--text-primary, #fff);
+}
+
+.wrapper-auth-desc {
+    margin: 0;
+    font-size: 0.75rem;
+    line-height: 1.45;
+    color: var(--text-secondary, rgba(255, 255, 255, 0.65));
+}
+
+.wrapper-auth-step {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.wrapper-passcode-wrap {
+    display: flex;
+    flex-direction: column;
+}
+
+.wrapper-2fa-input {
+    letter-spacing: 0.25em;
+    font-weight: 600;
+    text-align: center;
+    font-size: 1rem;
+}
+
+.wrapper-2fa-actions {
+    display: flex;
+    gap: 8px;
+}
+
+.wrapper-2fa-actions .btn-secondary {
+    flex: 0 0 auto;
+    min-height: 38px;
+    padding: 0 14px;
+}
+
+.btn-wrapper-submit {
+    width: 100%;
+    justify-content: center;
+    min-height: 38px;
+}
+
+.wrapper-auth-msg {
+    font-size: 0.76rem;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm, 6px);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-secondary, #ccc);
+}
+
+.wrapper-auth-msg.error {
+    background: rgba(255, 69, 58, 0.12);
+    border: 1px solid rgba(255, 69, 58, 0.3);
+    color: #ff6961;
+}
+
+.wrapper-auth-msg.info {
+    background: rgba(10, 132, 255, 0.12);
+    border: 1px solid rgba(10, 132, 255, 0.3);
+    color: #64d2ff;
 }
 
 .btn-restart-wrapper:hover {

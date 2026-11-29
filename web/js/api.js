@@ -163,6 +163,22 @@ class GamdlApi {
         return this._fetch('/api/wrapper/restart', { method: 'POST' });
     }
 
+    async loginWrapper(appleId, password, passcode) {
+        return this._fetch('/api/wrapper/login', {
+            method: 'POST',
+            headers: { 'X-Reserve-Passcode': passcode },
+            body: JSON.stringify({ apple_id: appleId, password }),
+        });
+    }
+
+    async submitWrapper2FA(code, passcode) {
+        return this._fetch('/api/wrapper/2fa', {
+            method: 'POST',
+            headers: { 'X-Reserve-Passcode': passcode },
+            body: JSON.stringify({ code }),
+        });
+    }
+
     // ── Files ─────────────────────────────────────────────────────────────
 
     async getFiles() {

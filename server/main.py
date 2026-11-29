@@ -112,6 +112,10 @@ async def _wrapper_watchdog_loop() -> None:
     while True:
         await asyncio.sleep(_WRAPPER_WATCHDOG_INTERVAL)
         try:
+            # Skip watchdog checks while user is completing interactive Wrapper login / 2FA
+            import time as _time
+            if _time.time() - getattr(api_routes, "_wrapper_login_in_progress", 0.0) < 90:
+                continue
 
             # Run synchronous health check in thread executor
             is_healthy = await asyncio.get_event_loop().run_in_executor(
