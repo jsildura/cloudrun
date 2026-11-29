@@ -448,9 +448,28 @@
                                 </svg>
                             </button>
                         </div>
-                        <p class="wrapper-auth-desc">
+                        <p class="wrapper-auth-desc" id="wrapper-auth-desc">
                             Sign in with an active Apple Music account to enable Lossless &amp; Dolby Atmos decryption.
                         </p>
+
+                        <!-- Connected View (shown when Wrapper is already signed in & running) -->
+                        <div id="wrapper-connected-step" class="wrapper-auth-step" style="display: none;">
+                            <div class="wrapper-connected-banner">
+                                <span class="wrapper-status-dot online"></span>
+                                <div class="wrapper-connected-info">
+                                    <span class="wrapper-connected-title">Wrapper Active</span>
+                                    <span class="wrapper-connected-account" id="wrapper-connected-account">Signed in on server</span>
+                                </div>
+                            </div>
+                            <div class="wrapper-2fa-actions">
+                                <button type="button" class="btn-auth wrapper-btn-back" id="btn-wrapper-switch-account">
+                                    Switch Account
+                                </button>
+                                <button type="button" class="btn-auth btn-wrapper-logout" id="btn-wrapper-logout">
+                                    <span>Sign Out</span>
+                                </button>
+                            </div>
+                        </div>
 
                         <!-- Step 1: Email + Password -->
                         <form id="wrapper-login-step" class="wrapper-auth-step" onsubmit="return false;">

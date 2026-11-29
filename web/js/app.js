@@ -474,6 +474,9 @@
         checkWrapperStatus();
     }
 
+    let _wrapperAvailable = false;
+    let _wrapperAccountEmail = null;
+
     async function checkWrapperStatus() {
         const restartBtn = $('#btn-restart-wrapper');
         const authBtnLabel = $('#btn-auth-wrapper-label');
@@ -484,11 +487,13 @@
         if (restartBtn) restartBtn.style.display = 'none';
 
         try {
-            const { available } = await api.getWrapperStatus();
+            const { available, account } = await api.getWrapperStatus();
+            _wrapperAvailable = Boolean(available);
+            _wrapperAccountEmail = account || null;
             if (available) {
                 wrapperCheckbox.disabled = false;
                 wrapperStatusDot.className = 'wrapper-status-dot online';
-                wrapperStatusDot.title = 'Wrapper is running';
+                wrapperStatusDot.title = account ? `Wrapper running (${account})` : 'Wrapper is running';
                 if (restartBtn) restartBtn.style.display = 'none';
                 if (authBtnLabel) authBtnLabel.textContent = 'Account';
             } else {
@@ -499,6 +504,8 @@
                 if (authBtnLabel) authBtnLabel.textContent = 'Sign In';
             }
         } catch (e) {
+            _wrapperAvailable = false;
+            _wrapperAccountEmail = null;
             wrapperCheckbox.disabled = true;
             wrapperStatusDot.className = 'wrapper-status-dot offline';
             wrapperStatusDot.title = 'Wrapper is not reachable';
@@ -2944,8 +2951,13 @@
     }
 
     const wrapperAuthCard = $('#wrapper-auth-card');
+    const wrapperAuthDesc = $('#wrapper-auth-desc');
     const btnAuthWrapper = $('#btn-auth-wrapper');
     const btnWrapperAuthClose = $('#btn-wrapper-auth-close');
+    const wrapperConnectedStep = $('#wrapper-connected-step');
+    const wrapperConnectedAccount = $('#wrapper-connected-account');
+    const btnWrapperLogout = $('#btn-wrapper-logout');
+    const btnWrapperSwitchAccount = $('#btn-wrapper-switch-account');
     const wrapperLoginStep = $('#wrapper-login-step');
     const wrapper2faStep = $('#wrapper-2fa-step');
     const wrapperAppleIdInput = $('#wrapper-apple-id');
@@ -2995,14 +3007,32 @@
         wrapperAuthMsg.style.display = '';
     }
 
+    function showWrapperLoginForm() {
+        stopWrapper2faCountdown();
+        if (wrapperConnectedStep) wrapperConnectedStep.style.display = 'none';
+        if (wrapper2faStep) wrapper2faStep.style.display = 'none';
+        if (wrapperLoginStep) wrapperLoginStep.style.display = '';
+        if (wrapperAuthDesc) wrapperAuthDesc.style.display = '';
+        setWrapperAuthMsg('');
+        setTimeout(() => wrapperAppleIdInput?.focus(), 50);
+    }
+
     function openWrapperAuthCard() {
         if (!wrapperAuthCard) return;
         stopWrapper2faCountdown();
-        if (wrapperLoginStep) wrapperLoginStep.style.display = '';
-        if (wrapper2faStep) wrapper2faStep.style.display = 'none';
         setWrapperAuthMsg('');
         wrapperAuthCard.style.display = 'flex';
-        setTimeout(() => wrapperAppleIdInput?.focus(), 50);
+        if (_wrapperAvailable && wrapperConnectedStep) {
+            if (wrapperConnectedAccount) {
+                wrapperConnectedAccount.textContent = _wrapperAccountEmail || 'Authenticated on server';
+            }
+            wrapperConnectedStep.style.display = '';
+            if (wrapperLoginStep) wrapperLoginStep.style.display = 'none';
+            if (wrapper2faStep) wrapper2faStep.style.display = 'none';
+            if (wrapperAuthDesc) wrapperAuthDesc.style.display = 'none';
+        } else {
+            showWrapperLoginForm();
+        }
     }
 
     function closeWrapperAuthCard() {
@@ -3010,6 +3040,41 @@
         stopWrapper2faCountdown();
         wrapperAuthCard.style.display = 'none';
         setWrapperAuthMsg('');
+    }
+
+    if (btnWrapperSwitchAccount) {
+        btnWrapperSwitchAccount.addEventListener('click', showWrapperLoginForm);
+    }
+
+    if (btnWrapperLogout) {
+        btnWrapperLogout.addEventListener('click', async () => {
+            btnWrapperLogout.disabled = true;
+            const labelSpan = btnWrapperLogout.querySelector('span');
+            const origText = labelSpan ? labelSpan.textContent : 'Sign Out';
+            if (labelSpan) labelSpan.textContent = 'Signing out…';
+            setWrapperAuthMsg('Stopping Wrapper & clearing saved session…', 'info');
+
+            try {
+                const res = await api.logoutWrapper();
+                if (res.status === 'ok') {
+                    wrapperCheckbox.checked = false;
+                    wrapperCheckbox.disabled = true;
+                    const cfg = loadLocalSettings();
+                    cfg.use_wrapper = false;
+                    saveLocalSettings(cfg);
+                    closeWrapperAuthCard();
+                    toast('Signed out of Wrapper', 'success');
+                    await checkWrapperStatus();
+                } else {
+                    setWrapperAuthMsg(res.message || 'Failed to sign out of Wrapper.', 'error');
+                }
+            } catch (err) {
+                setWrapperAuthMsg(err.message || 'Failed to sign out of Wrapper.', 'error');
+            } finally {
+                btnWrapperLogout.disabled = false;
+                if (labelSpan) labelSpan.textContent = origText;
+            }
+        });
     }
 
     if (btnAuthWrapper) {

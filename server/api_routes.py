@@ -916,9 +916,17 @@ def check_wrapper_healthy() -> bool:
 async def wrapper_status(request: Request) -> dict:
     """Check if the Wrapper service is reachable and decrypt port 10020 is responsive."""
     import asyncio
+    import json
     _check_rate_limit(request)
     available = await asyncio.get_event_loop().run_in_executor(None, check_wrapper_healthy)
-    return {"available": available}
+    account = None
+    meta_path = Path.home() / ".gamdl" / "wrapper_account.json"
+    if available and meta_path.is_file():
+        try:
+            account = json.loads(meta_path.read_text(encoding="utf-8")).get("apple_id")
+        except Exception:
+            pass
+    return {"available": available, "account": account}
 
 
 _last_wrapper_restart: float = 0.0
@@ -1054,6 +1062,59 @@ def _get_wrapper_files_dirs() -> list[str]:
     return result
 
 
+def _save_wrapper_account_meta(apple_id: str | None) -> None:
+    """Store or clear the active Wrapper Apple ID label (never stores passwords)."""
+    import json
+    meta_path = Path.home() / ".gamdl" / "wrapper_account.json"
+    try:
+        if apple_id:
+            meta_path.parent.mkdir(parents=True, exist_ok=True)
+            meta_path.write_text(json.dumps({"apple_id": apple_id}), encoding="utf-8")
+        elif meta_path.exists():
+            meta_path.unlink()
+    except Exception:
+        pass
+
+
+def _clear_wrapper_session_files() -> None:
+    """Delete all stored Wrapper FairPlay / Apple ID session files."""
+    import shutil
+    for files_dir in _get_wrapper_files_dirs():
+        try:
+            if os.path.isdir(files_dir):
+                for entry in os.listdir(files_dir):
+                    full = os.path.join(files_dir, entry)
+                    if os.path.isdir(full) and not os.path.islink(full):
+                        shutil.rmtree(full, ignore_errors=True)
+                    else:
+                        try:
+                            os.remove(full)
+                        except OSError:
+                            pass
+            else:
+                os.makedirs(files_dir, exist_ok=True)
+        except Exception as e:
+            logger.warning("Could not clear wrapper files dir %s: %s", files_dir, e)
+
+
+def do_wrapper_logout() -> dict:
+    """Stop Wrapper and wipe its persisted FairPlay session files."""
+    global _wrapper_login_in_progress, _wrapper_login_proc
+    _wrapper_login_in_progress = 0.0
+    _wrapper_login_proc = None
+    _kill_wrapper_processes()
+    time.sleep(0.3)
+    _clear_wrapper_session_files()
+    _save_wrapper_account_meta(None)
+    if sys.platform != "win32" and os.path.isfile("/tmp/wrapper.log"):
+        try:
+            open("/tmp/wrapper.log", "w").close()
+        except Exception:
+            pass
+    logger.info("Wrapper signed out and session files cleared")
+    return {"status": "ok", "message": "Signed out of Wrapper."}
+
+
 def _extract_wrapper_dialog_error(wlog: str, default: str) -> str:
     """Extract the most recent meaningful title/message from Wrapper dialogHandler/credentialHandler logs."""
     import re
@@ -1085,22 +1146,8 @@ def do_wrapper_login(apple_id: str, password: str) -> dict:
     time.sleep(0.4)
 
     # Clear stale/expired FairPlay session files so the new Apple ID logs in cleanly
-    for files_dir in _get_wrapper_files_dirs():
-        try:
-            if os.path.isdir(files_dir):
-                for entry in os.listdir(files_dir):
-                    full = os.path.join(files_dir, entry)
-                    if os.path.isdir(full) and not os.path.islink(full):
-                        shutil.rmtree(full, ignore_errors=True)
-                    else:
-                        try:
-                            os.remove(full)
-                        except OSError:
-                            pass
-            else:
-                os.makedirs(files_dir, exist_ok=True)
-        except Exception as e:
-            logger.warning("Could not reset wrapper files dir %s: %s", files_dir, e)
+    _clear_wrapper_session_files()
+    _save_wrapper_account_meta(apple_id)
 
     wrapper_bin = "/app/Wrapper/wrapper"
     if not os.path.isfile(wrapper_bin):
@@ -1304,6 +1351,16 @@ async def wrapper_submit_2fa(req: Wrapper2FARequest, request: Request) -> Wrappe
     res = await asyncio.get_event_loop().run_in_executor(
         None, do_wrapper_submit_2fa, req.code
     )
+    return WrapperAuthResponse(**res)
+
+
+@router.post("/wrapper/logout", response_model=WrapperAuthResponse)
+async def wrapper_logout(request: Request) -> WrapperAuthResponse:
+    """Sign out of Wrapper and remove saved FairPlay session files."""
+    import asyncio
+
+    _check_rate_limit(request)
+    res = await asyncio.get_event_loop().run_in_executor(None, do_wrapper_logout)
     return WrapperAuthResponse(**res)
 
 

@@ -177,6 +177,10 @@ class GamdlApi {
         });
     }
 
+    async logoutWrapper() {
+        return this._fetch('/api/wrapper/logout', { method: 'POST' });
+    }
+
     // ── Files ─────────────────────────────────────────────────────────────
 
     async getFiles() {
