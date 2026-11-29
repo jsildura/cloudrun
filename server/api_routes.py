@@ -674,7 +674,9 @@ def _get_container_memory_stats() -> tuple[int, int, float]:
     else:
         total_bytes = cgroup_limit or vm.total
 
-    if proc_rss > 0:
+    if cgroup_usage is not None and proc_rss > 0:
+        used_bytes = min(max(proc_rss, cgroup_usage), total_bytes)
+    elif proc_rss > 0:
         used_bytes = proc_rss
     elif cgroup_usage is not None:
         used_bytes = min(cgroup_usage, total_bytes)

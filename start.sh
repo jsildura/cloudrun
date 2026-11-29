@@ -144,10 +144,31 @@ if [ -f "/system/bin/main" ] || [ -f "$ROOTFS_MAIN" ] || [ -x "$WRAPPER_BIN" ]; 
     fi
 fi
 
-# Start auto-cleanup for old download temp files (every 5 minutes, deletes dirs older than 15 minutes)
-echo "[2/2] Starting auto-cleanup (removing /tmp/gamdl_* older than 15 min, every 5 min)..."
+# Keep glibc arenas tight so multi-threaded Python/ffmpeg/Wrapper don't hoard RSS
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+
+# On gVisor / PaaS containers, /tmp is often RAM-backed tmpfs (counting against 1.5GB RAM).
+# Redirect TMPDIR to a real disk-backed folder whenever /tmp is tmpfs.
+TMP_FS_TYPE=$(stat -f -c %T /tmp 2>/dev/null || echo "")
+if [ "$TMP_FS_TYPE" = "tmpfs" ]; then
+    VAR_TMP_FS=$(stat -f -c %T /var/tmp 2>/dev/null || echo "")
+    if [ -d /var/tmp ] && [ "$VAR_TMP_FS" != "tmpfs" ] && [ -w /var/tmp ]; then
+        DISK_TMP="/var/tmp/gamdl_tmp"
+    else
+        DISK_TMP="/app/.gamdl_tmp"
+    fi
+    mkdir -p "$DISK_TMP" 2>/dev/null || true
+    export TMPDIR="$DISK_TMP"
+    export TEMP="$DISK_TMP"
+    export TMP="$DISK_TMP"
+    echo "  ✓ /tmp is tmpfs; using disk-backed TMPDIR=$TMPDIR"
+fi
+
+# Start auto-cleanup for old download temp files (every 5 minutes)
+CLEAN_DIR="${TMPDIR:-/tmp}"
+echo "[2/2] Starting auto-cleanup (cleaning $CLEAN_DIR/gamdl_* older than 15 min, every 5 min)..."
 (while true; do
-    find /tmp -maxdepth 1 -type d -name 'gamdl_*' -mmin +15 -exec rm -rf {} + 2>/dev/null
+    find "$CLEAN_DIR" /tmp -maxdepth 1 -type d -name 'gamdl_*' -mmin +15 -exec rm -rf {} + 2>/dev/null
     sleep 300
 done) &
 

@@ -28,10 +28,29 @@ class SampleInfo:
 
 
 @dataclass
+class SampleRef:
+    """Lightweight disk-backed reference to a single audio sample (zero payload in RAM)."""
+
+    offset: int
+    size: int
+    duration: int
+    desc_index: int
+
+
+@dataclass
 class SongInfo:
     """Extracted song information from MP4 file."""
 
     samples: List[SampleInfo] = field(default_factory=list)
+    moov_data: bytes = b""
+    ftyp_data: bytes = b""
+
+
+@dataclass
+class SongRefs:
+    """Extracted disk-backed sample references and header metadata from MP4 file."""
+
+    samples: List[SampleRef] = field(default_factory=list)
     moov_data: bytes = b""
     ftyp_data: bytes = b""
 
@@ -298,6 +317,165 @@ def _parse_moof_mdat(
     return samples
 
 
+def extract_song_refs(input_path: str) -> SongRefs:
+    """Extract ftyp/moov metadata and disk-backed sample offsets without loading mdat into RAM."""
+    import os
+
+    file_size = os.path.getsize(input_path)
+    song_refs = SongRefs()
+
+    boxes = []
+    with open(input_path, "rb") as f:
+        offset = 0
+        while offset < file_size - 8:
+            f.seek(offset)
+            size, box_type, header_size = read_box_header(f)
+            if size < header_size or offset + size > file_size:
+                break
+            boxes.append((offset, size, box_type, header_size))
+            offset += size
+
+        default_sample_duration = 1024
+        default_sample_size = 0
+
+        for b_off, b_size, b_type, _ in boxes:
+            if b_type == "ftyp" and not song_refs.ftyp_data:
+                f.seek(b_off)
+                song_refs.ftyp_data = f.read(b_size)
+            elif b_type == "moov" and not song_refs.moov_data:
+                f.seek(b_off)
+                song_refs.moov_data = f.read(b_size)
+
+        audio_track_id = (
+            _extract_audio_track_id(song_refs.moov_data) if song_refs.moov_data else 1
+        )
+
+        moof_entry = None
+        for b_off, b_size, b_type, b_hdr in boxes:
+            if b_type == "moof":
+                f.seek(b_off)
+                moof_entry = (b_off, f.read(b_size))
+            elif b_type == "mdat" and moof_entry is not None:
+                moof_offset, moof_data = moof_entry
+                mdat_data_offset = b_off + b_hdr
+                mdat_data_size = b_size - b_hdr
+                song_refs.samples.extend(
+                    _parse_moof_refs(
+                        moof_data=moof_data,
+                        mdat_data_size=mdat_data_size,
+                        default_sample_duration=default_sample_duration,
+                        default_sample_size=default_sample_size,
+                        audio_track_id=audio_track_id,
+                        moof_offset=moof_offset,
+                        mdat_data_offset=mdat_data_offset,
+                    )
+                )
+                moof_entry = None
+
+    logger.debug("Indexed %d streaming sample refs from %s", len(song_refs.samples), input_path)
+    return song_refs
+
+
+def _parse_moof_refs(
+    moof_data: bytes,
+    mdat_data_size: int,
+    default_sample_duration: int,
+    default_sample_size: int,
+    audio_track_id: int = 1,
+    moof_offset: int = 0,
+    mdat_data_offset: int = 0,
+) -> List[SampleRef]:
+    """Parse a moof box into disk-backed SampleRef entries without reading mdat bytes."""
+    refs: List[SampleRef] = []
+
+    offset = 8
+    while offset < len(moof_data) - 8:
+        size = struct.unpack(">I", moof_data[offset : offset + 4])[0]
+        box_type = moof_data[offset + 4 : offset + 8].decode("ascii", errors="replace")
+
+        if size == 0 or offset + size > len(moof_data):
+            break
+
+        if box_type == "traf":
+            tfhd_info = {
+                "track_id": 0,
+                "desc_index": 0,
+                "default_duration": default_sample_duration,
+                "default_size": default_sample_size,
+                "flags": 0,
+                "base_data_offset": None,
+            }
+            trun_entries = []
+            first_trun_data_offset = None
+
+            traf_offset = offset + 8
+            traf_end = offset + size
+            while traf_offset < traf_end - 8:
+                inner_size = struct.unpack(
+                    ">I", moof_data[traf_offset : traf_offset + 4]
+                )[0]
+                inner_type = moof_data[traf_offset + 4 : traf_offset + 8].decode(
+                    "ascii", errors="replace"
+                )
+                if inner_size == 0:
+                    break
+                if inner_type == "tfhd":
+                    _parse_tfhd(
+                        moof_data[traf_offset + 8 : traf_offset + inner_size], tfhd_info
+                    )
+                elif inner_type == "trun":
+                    entries, data_off = _parse_trun(
+                        moof_data[traf_offset + 8 : traf_offset + inner_size], tfhd_info
+                    )
+                    if first_trun_data_offset is None:
+                        first_trun_data_offset = data_off
+                    trun_entries.extend(entries)
+                traf_offset += inner_size
+
+            if tfhd_info["track_id"] != audio_track_id:
+                offset += size
+                continue
+
+            base = tfhd_info.get("base_data_offset")
+            if base is None:
+                base = moof_offset
+
+            if first_trun_data_offset is not None:
+                mdat_idx = (base + first_trun_data_offset) - mdat_data_offset
+            else:
+                mdat_idx = 0
+
+            mdat_read_offset = max(0, mdat_idx)
+            desc_index = tfhd_info["desc_index"]
+            if desc_index > 0:
+                desc_index -= 1
+
+            for entry in trun_entries:
+                sample_size = entry.get("size", tfhd_info["default_size"])
+                sample_duration = entry.get("duration", tfhd_info["default_duration"])
+                if sample_size > 0:
+                    if mdat_read_offset + sample_size > mdat_data_size:
+                        raise ValueError(
+                            f"trun/mdat size mismatch: sample needs {sample_size} bytes "
+                            f"at mdat offset {mdat_read_offset}, but only "
+                            f"{mdat_data_size - mdat_read_offset} bytes remain. "
+                            "The MP4 is corrupt or uses an unsupported layout."
+                        )
+                    refs.append(
+                        SampleRef(
+                            offset=mdat_data_offset + mdat_read_offset,
+                            size=sample_size,
+                            duration=sample_duration,
+                            desc_index=desc_index,
+                        )
+                    )
+                    mdat_read_offset += sample_size
+
+        offset += size
+
+    return refs
+
+
 def _parse_tfhd(data: bytes, tfhd_info: dict):
     """Parse track fragment header box (FullBox: version + flags + content)."""
     if len(data) < 8:  # version(1) + flags(3) + track_id(4)
@@ -504,6 +682,115 @@ async def decrypt_samples(
             logger.debug(f"Error during socket cleanup: {e}")
 
 
+async def decrypt_samples_to_file(
+    wrapper_ip: str,
+    track_id: str,
+    fairplay_key: str,
+    input_path: str,
+    samples: List[SampleRef],
+    mdat_tmp_path: str,
+    progress_callback=None,
+) -> int:
+    """Stream samples from input_path through Wrapper directly to mdat_tmp_path on disk.
+
+    Returns total decrypted byte length written to mdat_tmp_path.
+    """
+    import time
+
+    host, port = wrapper_ip.split(":")
+    port_num = int(port)
+
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port_num), timeout=5.0
+        )
+    except asyncio.TimeoutError:
+        raise TimeoutError(
+            f"Failed to connect to Wrapper decrypt port at {wrapper_ip} within 5.0s. "
+            "The daemon may be hung or down."
+        )
+
+    total_bytes = 0
+    try:
+        last_desc_index = 255
+        keys = [PREFETCH_KEY, fairplay_key]
+        total_samples = len(samples)
+        start_time = time.time()
+        last_progress_time = start_time
+
+        with open(input_path, "rb") as in_f, open(mdat_tmp_path, "wb", buffering=1024 * 1024) as out_f:
+            for i, sample in enumerate(samples):
+                if last_desc_index != sample.desc_index:
+                    if last_desc_index != 255:
+                        writer.write(struct.pack("<I", 0))
+                        await writer.drain()
+
+                    key_uri = keys[min(sample.desc_index, len(keys) - 1)]
+                    id_bytes = b"0" if key_uri == PREFETCH_KEY else track_id.encode("utf-8")
+                    writer.write(struct.pack("B", len(id_bytes)))
+                    writer.write(id_bytes)
+
+                    key_bytes = key_uri.encode("utf-8")
+                    writer.write(struct.pack("B", len(key_bytes)))
+                    writer.write(key_bytes)
+                    await writer.drain()
+                    last_desc_index = sample.desc_index
+
+                in_f.seek(sample.offset)
+                sample_bytes = in_f.read(sample.size)
+                sample_len = len(sample_bytes)
+                truncated_len = sample_len & ~0xF
+
+                if truncated_len > 0:
+                    writer.write(struct.pack("<I", truncated_len))
+                    writer.write(sample_bytes[:truncated_len])
+                    await writer.drain()
+
+                    try:
+                        decrypted_sample = await asyncio.wait_for(
+                            reader.readexactly(truncated_len), timeout=20.0
+                        )
+                    except asyncio.TimeoutError:
+                        raise TimeoutError(
+                            f"Wrapper timed out after 20s while decrypting sample {i + 1}/{total_samples} "
+                            f"on {wrapper_ip}. The decryption daemon may be hung."
+                        )
+                    if len(decrypted_sample) != truncated_len:
+                        raise IOError(
+                            f"Short read: got {len(decrypted_sample)}, expected {truncated_len}"
+                        )
+                    out_f.write(decrypted_sample)
+                    total_bytes += truncated_len
+
+                if truncated_len < sample_len:
+                    out_f.write(sample_bytes[truncated_len:])
+                    total_bytes += sample_len - truncated_len
+
+                now = time.time()
+                if progress_callback and (
+                    i % 50 == 0 or now - last_progress_time > 0.5 or i == total_samples - 1
+                ):
+                    elapsed = now - start_time
+                    speed = total_bytes / elapsed if elapsed > 0 else 0
+                    progress_callback(i + 1, total_samples, total_bytes, speed)
+                    last_progress_time = now
+
+        try:
+            writer.write(bytes([0, 0, 0, 0, 0]))
+            await asyncio.wait_for(writer.drain(), timeout=2.0)
+        except Exception:
+            pass
+
+        logger.debug("Stream-decrypted %d samples (%d bytes)", len(samples), total_bytes)
+        return total_bytes
+    finally:
+        try:
+            writer.close()
+            await asyncio.wait_for(writer.wait_closed(), timeout=3.0)
+        except Exception as e:
+            logger.debug(f"Error during socket cleanup: {e}")
+
+
 def write_decrypted_m4a(
     output_path: str,
     song_info: SongInfo,
@@ -532,7 +819,19 @@ def write_decrypted_m4a(
     mdhd_creation = 0
     mdhd_modification = 0
 
-    if original_path:
+    if song_info.moov_data:
+        stsd_content = _extract_stsd_content(song_info.ftyp_data + song_info.moov_data)
+        timescale = _extract_timescale(song_info.moov_data)
+        mvhd_creation, mvhd_modification = _extract_timestamps_from_box(
+            song_info.moov_data, b"mvhd"
+        )
+        tkhd_creation, tkhd_modification = _extract_timestamps_from_box(
+            song_info.moov_data, b"tkhd"
+        )
+        mdhd_creation, mdhd_modification = _extract_timestamps_from_box(
+            song_info.moov_data, b"mdhd"
+        )
+    elif original_path:
         with open(original_path, "rb") as f:
             orig_data = f.read()
         stsd_content = _extract_stsd_content(orig_data)
@@ -545,18 +844,6 @@ def write_decrypted_m4a(
         )
         mdhd_creation, mdhd_modification = _extract_timestamps_from_box(
             orig_data, b"mdhd"
-        )
-    elif song_info.moov_data:
-        stsd_content = _extract_stsd_content(song_info.ftyp_data + song_info.moov_data)
-        timescale = _extract_timescale(song_info.moov_data)
-        mvhd_creation, mvhd_modification = _extract_timestamps_from_box(
-            song_info.moov_data, b"mvhd"
-        )
-        tkhd_creation, tkhd_modification = _extract_timestamps_from_box(
-            song_info.moov_data, b"tkhd"
-        )
-        mdhd_creation, mdhd_modification = _extract_timestamps_from_box(
-            song_info.moov_data, b"mdhd"
         )
 
     with open(output_path, "wb") as f:
@@ -586,6 +873,67 @@ def write_decrypted_m4a(
         _write_mdat(f, decrypted_data)
 
     logger.debug(f"Wrote decrypted file to {output_path}")
+
+
+def write_decrypted_m4a_from_file(
+    output_path: str,
+    song_refs: SongRefs,
+    mdat_tmp_path: str,
+    mdat_total_size: int,
+) -> None:
+    """Assemble final non-fragmented M4A by streaming decrypted mdat from disk."""
+    stsd_content = None
+    timescale = 44100
+    mvhd_creation = 0
+    mvhd_modification = 0
+    tkhd_creation = 0
+    tkhd_modification = 0
+    mdhd_creation = 0
+    mdhd_modification = 0
+
+    if song_refs.moov_data:
+        stsd_content = _extract_stsd_content(song_refs.ftyp_data + song_refs.moov_data)
+        timescale = _extract_timescale(song_refs.moov_data)
+        mvhd_creation, mvhd_modification = _extract_timestamps_from_box(
+            song_refs.moov_data, b"mvhd"
+        )
+        tkhd_creation, tkhd_modification = _extract_timestamps_from_box(
+            song_refs.moov_data, b"tkhd"
+        )
+        mdhd_creation, mdhd_modification = _extract_timestamps_from_box(
+            song_refs.moov_data, b"mdhd"
+        )
+
+    with open(output_path, "wb", buffering=1024 * 1024) as f:
+        _write_ftyp(f)
+        total_duration = sum(s.duration for s in song_refs.samples)
+        _write_moov(
+            f,
+            song_refs.samples,
+            total_duration,
+            timescale,
+            stsd_content,
+            b"",
+            mvhd_creation,
+            mvhd_modification,
+            tkhd_creation,
+            tkhd_modification,
+            mdhd_creation,
+            mdhd_modification,
+        )
+        box_size = mdat_total_size + 8
+        if box_size <= 0xFFFFFFFF:
+            f.write(struct.pack(">I", box_size))
+            f.write(b"mdat")
+        else:
+            f.write(struct.pack(">I", 1))
+            f.write(b"mdat")
+            f.write(struct.pack(">Q", mdat_total_size + 16))
+        with open(mdat_tmp_path, "rb") as mf:
+            while chunk := mf.read(1024 * 1024):
+                f.write(chunk)
+
+    logger.debug("Wrote streamed decrypted file to %s", output_path)
 
 
 def _write_box(f, box_type: bytes, content: bytes):
@@ -730,11 +1078,14 @@ def _write_moov(
     _write_fullbox(f, b"stsc", 0, 0, stsc_content)
 
     # stsz (sample size)
-    stsz_content = struct.pack(">I", 0)  # sample_size (0 = variable)
-    stsz_content += struct.pack(">I", len(samples))  # sample_count
+    stsz_parts = [
+        struct.pack(">I", 0),  # sample_size (0 = variable)
+        struct.pack(">I", len(samples)),  # sample_count
+    ]
     for sample in samples:
-        stsz_content += struct.pack(">I", len(sample.data))
-    _write_fullbox(f, b"stsz", 0, 0, stsz_content)
+        s_len = sample.size if hasattr(sample, "size") else len(sample.data)
+        stsz_parts.append(struct.pack(">I", s_len))
+    _write_fullbox(f, b"stsz", 0, 0, b"".join(stsz_parts))
 
     # co64 (64-bit chunk offset) — always use 64-bit offsets so output files
     # over 4 GiB (long DJ mixes, high-bitrate ALAC, video) are not truncated.
@@ -1219,42 +1570,34 @@ async def decrypt_file(
     output_path: str,
     progress_callback=None,
 ) -> None:
-    """
-    Main decryption function - decrypt an encrypted MP4 file via the wrapper.
+    """Decrypt an encrypted MP4 file via Wrapper using disk-backed streaming."""
+    import os
 
-    This is the Python equivalent of the amdecrypt tool:
-    1. Extract samples from encrypted MP4
-    2. Send samples to wrapper for FairPlay decryption
-    3. Reassemble decrypted MP4 with clean metadata
-
-    Args:
-        wrapper_ip: Wrapper decrypt port address (e.g., "127.0.0.1:10020")
-        track_id: Apple Music track ID
-        fairplay_key: FairPlay key URI (skd://...)
-        input_path: Path to encrypted MP4 file
-        output_path: Path for decrypted output file
-        progress_callback: Optional callback(current, total, bytes, speed) for decryption progress
-    """
     logger.debug(f"Decrypting {input_path} -> {output_path}")
 
-    # Extract samples (run in thread to not block)
-    song_info = await asyncio.to_thread(extract_song, input_path)
+    song_refs = await asyncio.to_thread(extract_song_refs, input_path)
+    mdat_tmp_path = f"{output_path}.mdat.tmp"
 
-    # Decrypt samples via wrapper
-    decrypted_data = await decrypt_samples(
-        wrapper_ip,
-        track_id,
-        fairplay_key,
-        song_info.samples,
-        progress_callback,
-    )
-
-    # Write output file (preserve original structure, replace mdat content)
-    # Encryption metadata is automatically cleaned during stsd extraction
-    await asyncio.to_thread(
-        write_decrypted_m4a,
-        output_path,
-        song_info,
-        decrypted_data,
-        input_path,  # Pass original path for codec info extraction
-    )
+    try:
+        mdat_total_size = await decrypt_samples_to_file(
+            wrapper_ip,
+            track_id,
+            fairplay_key,
+            input_path,
+            song_refs.samples,
+            mdat_tmp_path,
+            progress_callback,
+        )
+        await asyncio.to_thread(
+            write_decrypted_m4a_from_file,
+            output_path,
+            song_refs,
+            mdat_tmp_path,
+            mdat_total_size,
+        )
+    finally:
+        try:
+            if os.path.exists(mdat_tmp_path):
+                os.remove(mdat_tmp_path)
+        except OSError:
+            pass

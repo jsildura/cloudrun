@@ -5,6 +5,8 @@ with real-time progress tracking via SSE broadcast.
 """
 
 import asyncio
+import ctypes
+import gc
 import hashlib
 import logging
 import os
@@ -56,8 +58,19 @@ from .models import DownloadJob, DownloadStage, PreviewResponse, PreviewTrack, T
 logger = logging.getLogger(__name__)
 
 
-# Global concurrency semaphore — max 2 download jobs running at once across all users
-_download_semaphore = asyncio.Semaphore(2)
+# Global concurrency semaphore — default 1 active download job at a time to stay
+# well below 1.5 GB free-tier container RAM limits during ALAC/video jobs
+_download_semaphore = asyncio.Semaphore(max(1, int(os.environ.get("MAX_CONCURRENT_JOBS", "1"))))
+
+
+def _trim_memory() -> None:
+    """Force Python GC and ask glibc to return freed arena pages to the OS."""
+    gc.collect()
+    if os.name == "posix":
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
 
 # Ordered list of (job_id, DownloadJob) tuples currently waiting for a slot
 _waiting_jobs: list[tuple[str, object]] = []
@@ -808,7 +821,7 @@ class DownloadManager:
 
         # Pre-check disk space (1GB emergency threshold)
         if not self._check_disk_space():
-            free_mb = round(shutil.disk_usage('/tmp').free / 1048576)
+            free_mb = round(shutil.disk_usage(tempfile.gettempdir()).free / 1048576)
             raise ValueError(
                 f"Server disk space is critically low ({free_mb} MB available, 1024 MB required). "
                 "An emergency cleanup pass was executed. Please wait for active downloads to finish and try again."
@@ -1310,6 +1323,7 @@ class DownloadManager:
                         break
 
                 await self._broadcast_job(job)
+                _trim_memory()
 
             # 5. Download animated artwork (MP4) for albums/playlists
             if (
@@ -1367,6 +1381,8 @@ class DownloadManager:
             # For collections, preserve files so retries can resume.
             if not self._is_collection_url(url):
                 self._cleanup_job(job_id)
+        finally:
+            _trim_memory()
 
     def cancel_job(self, job_id: str) -> bool:
         """Cancel a running job."""
