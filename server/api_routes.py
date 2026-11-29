@@ -1054,9 +1054,24 @@ def _get_wrapper_files_dirs() -> list[str]:
     return result
 
 
+def _extract_wrapper_dialog_error(wlog: str, default: str) -> str:
+    """Extract the most recent meaningful title/message from Wrapper dialogHandler/credentialHandler logs."""
+    import re
+
+    matches = re.findall(r"\{title:\s*([^,}]*),\s*message:\s*([^,}]*)", wlog)
+    for title, msg in reversed(matches):
+        t = title.strip()
+        m = msg.strip()
+        if t.lower() == "sign in" and not m:
+            continue
+        parts = [p for p in (t, m) if p]
+        if parts:
+            return " — ".join(parts)
+    return default
+
+
 def do_wrapper_login(apple_id: str, password: str) -> dict:
     """Start Wrapper with -L apple_id:password -F and watch for 2FA prompt or readiness."""
-    import re
     import shutil
 
     global _wrapper_login_in_progress, _wrapper_login_proc
@@ -1141,56 +1156,58 @@ def do_wrapper_login(apple_id: str, password: str) -> dict:
         _wrapper_login_in_progress = 0.0
         return {"status": "error", "message": f"Failed to launch Wrapper: {e}"}
 
+    wlog = ""
     for _ in range(50):
         time.sleep(0.5)
         if check_wrapper_healthy():
             _wrapper_login_in_progress = 0.0
             return {"status": "ok", "message": "Wrapper authenticated and running!"}
 
-        wlog = ""
         if sys.platform != "win32" and os.path.isfile("/tmp/wrapper.log"):
             try:
                 wlog = open("/tmp/wrapper.log", "r", errors="ignore").read()
             except Exception:
                 pass
 
-        if "Enter your 2FA code" in wlog or "2FA: true" in wlog:
+        if "Enter your 2FA code" in wlog or "2FA: true" in wlog or "Waiting for input" in wlog:
             _wrapper_login_in_progress = time.time()
+            logger.info("Wrapper login requires 2FA")
             return {
                 "status": "needs_2fa",
-                "message": "Enter the 6-digit verification code sent to your Apple device.",
+                "message": "Enter the 6-digit verification code sent to your Apple device / SMS.",
             }
 
         if "No Active Subscription" in wlog or "end lease code 3063" in wlog:
             _wrapper_login_in_progress = 0.0
             _kill_wrapper_processes()
+            logger.warning("Wrapper login failed: no active subscription")
             return {
                 "status": "error",
                 "message": "Signed in, but this Apple ID does not have an active Apple Music subscription.",
             }
 
-        # Detect wrong password / locked Apple ID (credentialHandler called a 2nd time without 2FA, or error dialog)
-        if wlog.count("credentialHandler:") >= 2 and "2FA: true" not in wlog:
+        if "[!] login failed" in wlog or (wlog.count("credentialHandler:") >= 2 and "2FA: true" not in wlog):
             _wrapper_login_in_progress = 0.0
             _kill_wrapper_processes()
-            m = re.findall(r"message:\s*([^,}]+)", wlog)
-            err_msg = m[-1].strip() if m else "Incorrect Apple ID or password."
+            err_msg = _extract_wrapper_dialog_error(wlog, "Incorrect Apple ID or password.")
+            logger.warning("Wrapper login failed: %s", err_msg)
             return {"status": "error", "message": err_msg}
 
         if _wrapper_login_proc.poll() is not None:
             _wrapper_login_in_progress = 0.0
-            m = re.findall(r"message:\s*([^,}]+)", wlog)
-            err_msg = m[-1].strip() if m else "Wrapper login exited unexpectedly. Check credentials."
+            err_msg = _extract_wrapper_dialog_error(wlog, "Wrapper login exited unexpectedly. Check credentials.")
+            logger.warning("Wrapper login process exited: %s | log=%r", err_msg, wlog[-300:])
             return {"status": "error", "message": err_msg}
 
     _wrapper_login_in_progress = 0.0
-    return {"status": "error", "message": "Timed out waiting for Apple authentication response."}
+    last_lines = [ln.strip() for ln in wlog.splitlines() if ln.strip() and "__bionic_" not in ln]
+    hint = f" ({last_lines[-1]})" if last_lines else ""
+    logger.warning("Wrapper login timed out | log=%r", wlog[-400:])
+    return {"status": "error", "message": f"Timed out waiting for Apple authentication response{hint}."}
 
 
 def do_wrapper_submit_2fa(code: str) -> dict:
     """Write the 6-digit 2FA code to 2fa.txt and wait for Wrapper to finish login & bind ports."""
-    import re
-
     global _wrapper_login_in_progress, _wrapper_login_proc
 
     clean_code = "".join(ch for ch in code.strip() if ch.isdigit())
@@ -1214,13 +1231,13 @@ def do_wrapper_submit_2fa(code: str) -> dict:
         return {"status": "error", "message": "Could not write 2FA code to Wrapper directory."}
 
     cached_seen_at: float | None = None
+    wlog = ""
     for _ in range(50):
         time.sleep(0.5)
         if check_wrapper_healthy():
             _wrapper_login_in_progress = 0.0
             return {"status": "ok", "message": "Wrapper authenticated and running!"}
 
-        wlog = ""
         if sys.platform != "win32" and os.path.isfile("/tmp/wrapper.log"):
             try:
                 wlog = open("/tmp/wrapper.log", "r", errors="ignore").read()
@@ -1239,6 +1256,12 @@ def do_wrapper_submit_2fa(code: str) -> dict:
             _wrapper_login_in_progress = 0.0
             return {"status": "error", "message": "2FA code timed out (60s limit). Please sign in again."}
 
+        if "[!] login failed" in wlog:
+            _wrapper_login_in_progress = 0.0
+            _kill_wrapper_processes()
+            err_msg = _extract_wrapper_dialog_error(wlog, "2FA verification failed. Please sign in again.")
+            return {"status": "error", "message": err_msg}
+
         if "account info cached successfully" in wlog and cached_seen_at is None:
             cached_seen_at = time.time()
 
@@ -1253,8 +1276,7 @@ def do_wrapper_submit_2fa(code: str) -> dict:
 
         if proc_exited and cached_seen_at is None:
             _wrapper_login_in_progress = 0.0
-            m = re.findall(r"message:\s*([^,}]+)", wlog)
-            err_msg = m[-1].strip() if m else "2FA verification failed. Please sign in again."
+            err_msg = _extract_wrapper_dialog_error(wlog, "2FA verification failed. Please sign in again.")
             return {"status": "error", "message": err_msg}
 
     _wrapper_login_in_progress = 0.0
