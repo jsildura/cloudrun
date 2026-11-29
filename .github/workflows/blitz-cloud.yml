@@ -70,6 +70,7 @@ jobs:
         with:
           ref: ${{ steps.claim.outputs.commit }}
           fetch-depth: ${{ steps.claim.outputs.depth }}
+          lfs: true
           persist-credentials: false
 
       - name: Build and store the image

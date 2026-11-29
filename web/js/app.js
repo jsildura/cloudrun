@@ -3278,12 +3278,15 @@
         else if (percent >= 80) el.classList.add('stat-warning');
     }
 
+    let _statsLoadedOnce = false;
+
     async function fetchSystemStats(force = false) {
         if (document.hidden) return;
-        if (!force && !hasRunningJobs()) return;
+        if (!force && _statsLoadedOnce && !hasRunningJobs()) return;
         try {
             const s = await api.getSystemStats();
             if (!s) return;
+            _statsLoadedOnce = true;
 
             statCpu.textContent = `CPU: ${Math.round(s.cpu_percent)}%`;
             statRam.textContent = `RAM: ${s.ram_used_mb}/${s.ram_total_mb} MB (${Math.round(s.ram_percent)}%)`;
