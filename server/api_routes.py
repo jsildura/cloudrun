@@ -1263,11 +1263,10 @@ def do_wrapper_submit_2fa(code: str) -> dict:
 
 @router.post("/wrapper/login", response_model=WrapperAuthResponse)
 async def wrapper_login(req: WrapperLoginRequest, request: Request) -> WrapperAuthResponse:
-    """Authenticate Wrapper with Apple ID & password (requires X-Reserve-Passcode header)."""
+    """Authenticate Wrapper with Apple ID & password."""
     import asyncio
 
     _check_rate_limit(request)
-    _check_reserve_passcode(request)
     res = await asyncio.get_event_loop().run_in_executor(
         None, do_wrapper_login, req.apple_id, req.password
     )
@@ -1276,11 +1275,10 @@ async def wrapper_login(req: WrapperLoginRequest, request: Request) -> WrapperAu
 
 @router.post("/wrapper/2fa", response_model=WrapperAuthResponse)
 async def wrapper_submit_2fa(req: Wrapper2FARequest, request: Request) -> WrapperAuthResponse:
-    """Submit 6-digit Apple 2FA code to complete Wrapper login (requires X-Reserve-Passcode header)."""
+    """Submit 6-digit Apple 2FA code to complete Wrapper login."""
     import asyncio
 
     _check_rate_limit(request)
-    _check_reserve_passcode(request)
     res = await asyncio.get_event_loop().run_in_executor(
         None, do_wrapper_submit_2fa, req.code
     )

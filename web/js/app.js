@@ -2946,17 +2946,41 @@
     const wrapperAuthCard = $('#wrapper-auth-card');
     const btnAuthWrapper = $('#btn-auth-wrapper');
     const btnWrapperAuthClose = $('#btn-wrapper-auth-close');
-    const wrapperPasscodeWrap = $('#wrapper-passcode-wrap');
-    const wrapperPasscodeInput = $('#wrapper-admin-passcode');
     const wrapperLoginStep = $('#wrapper-login-step');
     const wrapper2faStep = $('#wrapper-2fa-step');
     const wrapperAppleIdInput = $('#wrapper-apple-id');
     const wrapperPasswordInput = $('#wrapper-apple-password');
+    const btnWrapperPwToggle = $('#btn-wrapper-pw-toggle');
     const wrapper2faInput = $('#wrapper-2fa-code');
+    const wrapper2faTimer = $('#wrapper-2fa-timer');
     const btnWrapperLoginSubmit = $('#btn-wrapper-login-submit');
     const btnWrapper2faSubmit = $('#btn-wrapper-2fa-submit');
     const btnWrapper2faBack = $('#btn-wrapper-2fa-back');
     const wrapperAuthMsg = $('#wrapper-auth-msg');
+    let _wrapper2faInterval = null;
+
+    function stopWrapper2faCountdown() {
+        if (_wrapper2faInterval) {
+            clearInterval(_wrapper2faInterval);
+            _wrapper2faInterval = null;
+        }
+    }
+
+    function startWrapper2faCountdown(seconds = 58) {
+        stopWrapper2faCountdown();
+        let remaining = seconds;
+        if (wrapper2faTimer) wrapper2faTimer.textContent = `${remaining}s`;
+        _wrapper2faInterval = setInterval(() => {
+            remaining -= 1;
+            if (remaining <= 0) {
+                stopWrapper2faCountdown();
+                if (wrapper2faTimer) wrapper2faTimer.textContent = 'Expired';
+                setWrapperAuthMsg('Verification window expired (60s). Click Back to sign in again.', 'error');
+                return;
+            }
+            if (wrapper2faTimer) wrapper2faTimer.textContent = `${remaining}s`;
+        }, 1000);
+    }
 
     function setWrapperAuthMsg(text, type = '') {
         if (!wrapperAuthMsg) return;
@@ -2971,27 +2995,19 @@
         wrapperAuthMsg.style.display = '';
     }
 
-    function getEffectiveWrapperPasscode() {
-        const stored = sessionStorage.getItem('reserve_passcode');
-        if (stored) return stored;
-        return (wrapperPasscodeInput?.value || '').trim();
-    }
-
     function openWrapperAuthCard() {
         if (!wrapperAuthCard) return;
-        const stored = sessionStorage.getItem('reserve_passcode');
-        if (wrapperPasscodeWrap) {
-            wrapperPasscodeWrap.style.display = stored ? 'none' : '';
-        }
+        stopWrapper2faCountdown();
         if (wrapperLoginStep) wrapperLoginStep.style.display = '';
         if (wrapper2faStep) wrapper2faStep.style.display = 'none';
         setWrapperAuthMsg('');
         wrapperAuthCard.style.display = 'flex';
-        setTimeout(() => (stored ? wrapperAppleIdInput : wrapperPasscodeInput)?.focus(), 50);
+        setTimeout(() => wrapperAppleIdInput?.focus(), 50);
     }
 
     function closeWrapperAuthCard() {
         if (!wrapperAuthCard) return;
+        stopWrapper2faCountdown();
         wrapperAuthCard.style.display = 'none';
         setWrapperAuthMsg('');
     }
@@ -3010,47 +3026,53 @@
         btnWrapperAuthClose.addEventListener('click', closeWrapperAuthCard);
     }
 
+    if (btnWrapperPwToggle && wrapperPasswordInput) {
+        btnWrapperPwToggle.addEventListener('click', () => {
+            const isPw = wrapperPasswordInput.type === 'password';
+            wrapperPasswordInput.type = isPw ? 'text' : 'password';
+            btnWrapperPwToggle.title = isPw ? 'Hide password' : 'Show password';
+        });
+    }
+
     if (btnWrapper2faBack) {
         btnWrapper2faBack.addEventListener('click', () => {
+            stopWrapper2faCountdown();
             if (wrapper2faStep) wrapper2faStep.style.display = 'none';
             if (wrapperLoginStep) wrapperLoginStep.style.display = '';
             setWrapperAuthMsg('');
         });
     }
 
-    if (btnWrapperLoginSubmit) {
-        btnWrapperLoginSubmit.addEventListener('click', async () => {
-            const passcode = getEffectiveWrapperPasscode();
+    if (wrapperLoginStep) {
+        wrapperLoginStep.addEventListener('submit', async (e) => {
+            e.preventDefault();
             const appleId = (wrapperAppleIdInput?.value || '').trim();
             const password = wrapperPasswordInput?.value || '';
 
-            if (!passcode) {
-                setWrapperAuthMsg('Please enter the admin passcode.', 'error');
-                wrapperPasscodeInput?.focus();
-                return;
-            }
             if (!appleId || !password) {
                 setWrapperAuthMsg('Please enter both your Apple ID email and password.', 'error');
+                (appleId ? wrapperPasswordInput : wrapperAppleIdInput)?.focus();
                 return;
             }
 
-            btnWrapperLoginSubmit.disabled = true;
-            const origText = btnWrapperLoginSubmit.textContent;
-            btnWrapperLoginSubmit.textContent = 'Signing in…';
-            setWrapperAuthMsg('Connecting to Apple Music… (check your Apple devices for a 2FA prompt)', 'info');
+            if (btnWrapperLoginSubmit) btnWrapperLoginSubmit.disabled = true;
+            const labelSpan = btnWrapperLoginSubmit?.querySelector('span');
+            const origText = labelSpan ? labelSpan.textContent : 'Continue';
+            if (labelSpan) labelSpan.textContent = 'Signing in…';
+            setWrapperAuthMsg('Connecting to Apple Music… check your trusted device for a 2FA code.', 'info');
 
             try {
-                const res = await api.loginWrapper(appleId, password, passcode);
-                sessionStorage.setItem('reserve_passcode', passcode);
+                const res = await api.loginWrapper(appleId, password);
 
                 if (res.status === 'needs_2fa') {
                     if (wrapperLoginStep) wrapperLoginStep.style.display = 'none';
                     if (wrapper2faStep) wrapper2faStep.style.display = '';
+                    startWrapper2faCountdown(58);
                     if (wrapper2faInput) {
                         wrapper2faInput.value = '';
                         wrapper2faInput.focus();
                     }
-                    setWrapperAuthMsg(res.message || 'Enter the 6-digit Apple 2FA code within 60 seconds.', 'info');
+                    setWrapperAuthMsg(res.message || 'Enter the 6-digit code sent to your Apple device.', 'info');
                 } else if (res.status === 'ok') {
                     if (wrapperPasswordInput) wrapperPasswordInput.value = '';
                     closeWrapperAuthCard();
@@ -3063,30 +3085,30 @@
             } catch (err) {
                 setWrapperAuthMsg(err.message || 'Failed to authenticate Wrapper.', 'error');
             } finally {
-                btnWrapperLoginSubmit.disabled = false;
-                btnWrapperLoginSubmit.textContent = origText;
+                if (btnWrapperLoginSubmit) btnWrapperLoginSubmit.disabled = false;
+                if (labelSpan) labelSpan.textContent = origText;
             }
         });
     }
 
     async function handleSubmitWrapper2FA() {
-        if (!btnWrapper2faSubmit) return;
-        const passcode = getEffectiveWrapperPasscode();
         const code = (wrapper2faInput?.value || '').replace(/\D/g, '');
         if (code.length !== 6) {
-            setWrapperAuthMsg('Please enter the 6-digit verification code.', 'error');
+            setWrapperAuthMsg('Please enter all 6 digits of your verification code.', 'error');
             wrapper2faInput?.focus();
             return;
         }
 
-        btnWrapper2faSubmit.disabled = true;
-        const origText = btnWrapper2faSubmit.textContent;
-        btnWrapper2faSubmit.textContent = 'Verifying…';
-        setWrapperAuthMsg('Verifying 2FA code & starting FairPlay daemon…', 'info');
+        if (btnWrapper2faSubmit) btnWrapper2faSubmit.disabled = true;
+        const labelSpan = btnWrapper2faSubmit?.querySelector('span');
+        const origText = labelSpan ? labelSpan.textContent : 'Verify & Start';
+        if (labelSpan) labelSpan.textContent = 'Verifying…';
+        setWrapperAuthMsg('Verifying 2FA code & starting FairPlay service…', 'info');
 
         try {
-            const res = await api.submitWrapper2FA(code, passcode);
+            const res = await api.submitWrapper2FA(code);
             if (res.status === 'ok') {
+                stopWrapper2faCountdown();
                 if (wrapperPasswordInput) wrapperPasswordInput.value = '';
                 if (wrapper2faInput) wrapper2faInput.value = '';
                 closeWrapperAuthCard();
@@ -3099,20 +3121,21 @@
         } catch (err) {
             setWrapperAuthMsg(err.message || '2FA verification failed.', 'error');
         } finally {
-            btnWrapper2faSubmit.disabled = false;
-            btnWrapper2faSubmit.textContent = origText;
+            if (btnWrapper2faSubmit) btnWrapper2faSubmit.disabled = false;
+            if (labelSpan) labelSpan.textContent = origText;
         }
     }
 
-    if (btnWrapper2faSubmit) {
-        btnWrapper2faSubmit.addEventListener('click', handleSubmitWrapper2FA);
+    if (wrapper2faStep) {
+        wrapper2faStep.addEventListener('submit', (e) => {
+            e.preventDefault();
+            handleSubmitWrapper2FA();
+        });
     }
     if (wrapper2faInput) {
-        wrapper2faInput.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') {
-                e.preventDefault();
-                handleSubmitWrapper2FA();
-            }
+        wrapper2faInput.addEventListener('input', () => {
+            const digits = wrapper2faInput.value.replace(/\D/g, '').slice(0, 6);
+            if (wrapper2faInput.value !== digits) wrapper2faInput.value = digits;
         });
     }
 

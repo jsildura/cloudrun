@@ -432,41 +432,71 @@
                     <!-- Integrated Wrapper Apple ID Login + 2FA Panel -->
                     <div class="wrapper-auth-card" id="wrapper-auth-card" style="display: none;">
                         <div class="wrapper-auth-header">
-                            <span>Wrapper Apple ID Authentication</span>
-                            <button type="button" class="btn-icon-subtle" id="btn-wrapper-auth-close" title="Close">✕</button>
-                        </div>
-                        <p class="wrapper-auth-desc">
-                            Sign in once with an active Apple Music account to enable Lossless / Atmos FairPlay decryption on the server.
-                        </p>
-
-                        <div class="wrapper-passcode-wrap" id="wrapper-passcode-wrap">
-                            <input type="password" id="wrapper-admin-passcode" class="input-field"
-                                placeholder="Admin passcode (same as Accounts Pool)" autocomplete="off">
-                        </div>
-
-                        <!-- Step 1: Email + Password -->
-                        <div id="wrapper-login-step" class="wrapper-auth-step">
-                            <input type="email" id="wrapper-apple-id" class="input-field"
-                                placeholder="Apple ID email" autocomplete="username">
-                            <input type="password" id="wrapper-apple-password" class="input-field"
-                                placeholder="Apple ID password" autocomplete="current-password">
-                            <button type="button" class="btn-auth btn-wrapper-submit" id="btn-wrapper-login-submit">
-                                Sign In to Wrapper
+                            <div class="wrapper-auth-title">
+                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent)"
+                                    stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                                    <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                                </svg>
+                                <h4>Wrapper Sign In</h4>
+                            </div>
+                            <button type="button" class="btn-icon-subtle" id="btn-wrapper-auth-close" title="Close" aria-label="Close">
+                                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                                    stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                                    <line x1="18" y1="6" x2="6" y2="18"></line>
+                                    <line x1="6" y1="6" x2="18" y2="18"></line>
+                                </svg>
                             </button>
                         </div>
+                        <p class="wrapper-auth-desc">
+                            Sign in with an active Apple Music account to enable Lossless &amp; Dolby Atmos decryption.
+                        </p>
+
+                        <!-- Step 1: Email + Password -->
+                        <form id="wrapper-login-step" class="wrapper-auth-step" onsubmit="return false;">
+                            <div class="wrapper-field">
+                                <label for="wrapper-apple-id">Apple ID</label>
+                                <input type="email" id="wrapper-apple-id" class="wrapper-input"
+                                    placeholder="name@icloud.com" autocomplete="username" spellcheck="false">
+                            </div>
+                            <div class="wrapper-field">
+                                <label for="wrapper-apple-password">Password</label>
+                                <div class="wrapper-password-box">
+                                    <input type="password" id="wrapper-apple-password" class="wrapper-input"
+                                        placeholder="Enter password" autocomplete="current-password">
+                                    <button type="button" class="wrapper-pw-toggle" id="btn-wrapper-pw-toggle"
+                                        title="Show password" aria-label="Toggle password visibility" tabindex="-1">
+                                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                                            stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                            <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                                            <circle cx="12" cy="12" r="3"></circle>
+                                        </svg>
+                                    </button>
+                                </div>
+                            </div>
+                            <button type="submit" class="btn-auth btn-wrapper-submit" id="btn-wrapper-login-submit">
+                                <span>Continue</span>
+                            </button>
+                        </form>
 
                         <!-- Step 2: 6-digit 2FA Code -->
-                        <div id="wrapper-2fa-step" class="wrapper-auth-step" style="display: none;">
-                            <input type="text" id="wrapper-2fa-code" class="input-field wrapper-2fa-input"
-                                placeholder="6-digit Apple 2FA code" inputmode="numeric" maxlength="6"
-                                autocomplete="one-time-code">
+                        <form id="wrapper-2fa-step" class="wrapper-auth-step" style="display: none;" onsubmit="return false;">
+                            <div class="wrapper-field">
+                                <div class="wrapper-2fa-label-row">
+                                    <label for="wrapper-2fa-code">Verification Code</label>
+                                    <span class="wrapper-2fa-timer" id="wrapper-2fa-timer">60s</span>
+                                </div>
+                                <input type="text" id="wrapper-2fa-code" class="wrapper-input wrapper-2fa-input"
+                                    placeholder="000000" inputmode="numeric" maxlength="6"
+                                    autocomplete="one-time-code">
+                            </div>
                             <div class="wrapper-2fa-actions">
-                                <button type="button" class="btn-secondary" id="btn-wrapper-2fa-back">Back</button>
-                                <button type="button" class="btn-auth btn-wrapper-submit" id="btn-wrapper-2fa-submit">
-                                    Verify 2FA
+                                <button type="button" class="btn-auth wrapper-btn-back" id="btn-wrapper-2fa-back">Back</button>
+                                <button type="submit" class="btn-auth btn-wrapper-submit" id="btn-wrapper-2fa-submit">
+                                    <span>Verify &amp; Start</span>
                                 </button>
                             </div>
-                        </div>
+                        </form>
 
                         <div class="wrapper-auth-msg" id="wrapper-auth-msg" style="display: none;"></div>
                     </div>
