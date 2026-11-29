@@ -31,6 +31,76 @@ if [ -d "$WRAPPER_DIR/rootfs/data" ]; then
     ln -sfn "$PERSIST_WRAPPER_DATA" /data 2>/dev/null || true
 fi
 
+# Start a lightweight local DNS forwarder on 127.0.0.1:53 so Wrapper (which hardcodes
+# Alibaba China DNS 223.5.5.5 and ignores /etc/resolv.conf) uses the container's real DNS.
+if [ -f "/app/Wrapper/rootfs/system/bin/main" ]; then
+    python3 - <<'PYEOF' || true
+import socket
+
+ns = "1.1.1.1"
+try:
+    for line in open("/etc/resolv.conf"):
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[0] == "nameserver" and parts[1] != "127.0.0.1":
+            ns = parts[1]
+            break
+except Exception:
+    pass
+
+main_path = "/app/Wrapper/rootfs/system/bin/main"
+target_dns = b"1.1.1.1\x00\x00"
+try:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", 53))
+    s.close()
+    target_dns = b"127.0.0.1"
+except Exception:
+    pass
+
+b = bytearray(open(main_path, "rb").read())
+idx = b.find(b"223.5.5.5")
+if idx != -1:
+    b[idx:idx + 9] = target_dns
+    open(main_path, "wb").write(b)
+    label = target_dns.rstrip(b"\x00").decode()
+    print(f"  ✓ Wrapper DNS patched: 223.5.5.5 -> {label} (upstream: {ns})")
+PYEOF
+
+    # Launch the persistent 127.0.0.1:53 -> /etc/resolv.conf UDP DNS forwarder in the background
+    python3 - <<'PYEOF' >/dev/null 2>&1 &
+import socket, threading
+
+ns = "1.1.1.1"
+try:
+    for line in open("/etc/resolv.conf"):
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[0] == "nameserver" and parts[1] != "127.0.0.1":
+            ns = parts[1]
+            break
+except Exception:
+    pass
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+sock.bind(("127.0.0.1", 53))
+
+def handle(data, addr):
+    try:
+        up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        up.settimeout(4.0)
+        up.sendto(data, (ns, 53))
+        resp, _ = up.recvfrom(4096)
+        sock.sendto(resp, addr)
+        up.close()
+    except Exception:
+        pass
+
+while True:
+    data, addr = sock.recvfrom(4096)
+    threading.Thread(target=handle, args=(data, addr), daemon=True).start()
+PYEOF
+fi
+
 # Start the Wrapper in the background (native /system/bin/main preferred for gVisor & speed)
 export ANDROID_DATA="${ANDROID_DATA:-/data}"
 export ANDROID_ROOT="${ANDROID_ROOT:-/system}"
