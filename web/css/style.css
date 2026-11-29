@@ -2798,9 +2798,15 @@ h2.preview-title.skeleton,
     animation: skeletonShimmer 1.8s ease-in-out infinite;
     border-radius: 6px;
     color: transparent !important;
+    overflow: hidden;
     user-select: none;
     pointer-events: none;
     margin: 4px 0 6px 0;
+}
+
+h2.preview-title.skeleton>*,
+.preview-card.is-skeleton h2.preview-title>* {
+    display: none !important;
 }
 
 /* 3. Artist Skeleton */
@@ -2817,9 +2823,15 @@ span.preview-artist.skeleton,
     animation: skeletonShimmer 1.8s ease-in-out infinite;
     border-radius: 5px;
     color: transparent !important;
+    overflow: hidden;
     user-select: none;
     pointer-events: none;
     margin: 4px 0 2px 0;
+}
+
+span.preview-artist.skeleton>*,
+.preview-card.is-skeleton span.preview-artist>* {
+    display: none !important;
 }
 
 /* 4. Genre Skeleton */
@@ -2836,9 +2848,20 @@ span.preview-genre.skeleton,
     animation: skeletonShimmer 1.8s ease-in-out infinite;
     border-radius: 4px;
     color: transparent !important;
+    overflow: hidden;
     user-select: none;
     pointer-events: none;
     margin-top: 4px;
+}
+
+span.preview-genre.skeleton>*,
+.preview-card.is-skeleton span.preview-genre>* {
+    display: none !important;
+}
+
+.preview-card.is-skeleton .preview-description-wrap,
+.preview-card.is-skeleton .preview-toolbar {
+    display: none !important;
 }
 
 /* 5. Badges Skeleton */
@@ -2947,6 +2970,11 @@ div.preview-footer.skeleton,
     pointer-events: none;
     user-select: none;
     border-top: 1px solid var(--border);
+}
+
+div.preview-footer.skeleton>*,
+.preview-card.is-skeleton div.preview-footer>* {
+    display: none !important;
 }
 
 div.preview-footer.skeleton::before,

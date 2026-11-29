@@ -1674,6 +1674,19 @@
         _previewUrl = data.url;
         _previewMediaType = data.media_type || null;
 
+        // ── Fully load & buffer artwork (static image and/or animated video) while keeping skeleton intact ──
+        await _loadAndRenderArtwork(data);
+
+        // ── Ensure minimum dwell time so fast/cached requests do not flicker ──
+        const elapsed = Date.now() - startTime;
+        const remaining = Math.max(0, minSkeletonMs - elapsed);
+        if (remaining > 0) {
+            await new Promise((r) => setTimeout(r, remaining));
+        }
+
+        // Bail if preview was closed or superseded while loading artwork
+        if (_currentPreviewData !== data) return;
+
         // Populate header
         previewTitle.textContent = data.title;
         previewArtist.textContent = data.artist;
@@ -1699,13 +1712,6 @@
             previewDescriptionText.classList.add('clamped');
             previewDescriptionMore.textContent = 'MORE';
             previewDescriptionWrap.style.display = 'block';
-
-            // Check if text is long enough to warrant a MORE button
-            requestAnimationFrame(() => {
-                const isClampedOverflow = (previewDescriptionText.scrollHeight > previewDescriptionText.clientHeight + 4)
-                    || data.description.trim().length > 180;
-                previewDescriptionMore.style.display = isClampedOverflow ? 'inline-block' : 'none';
-            });
         } else {
             previewDescriptionWrap.style.display = 'none';
             previewDescriptionText.innerHTML = '';
@@ -1772,16 +1778,6 @@
             previewToolbar.classList.remove('visible');
         }
 
-        // ── Fully load & buffer artwork (static image and/or animated video) ──
-        await _loadAndRenderArtwork(data);
-
-        // ── Ensure minimum dwell time so fast/cached requests do not flicker ──
-        const elapsed = Date.now() - startTime;
-        const remaining = Math.max(0, minSkeletonMs - elapsed);
-        if (remaining > 0) {
-            await new Promise((r) => setTimeout(r, remaining));
-        }
-
         // ── Reveal: Dismiss skeleton state only now that ALL content & artwork are 100% ready ──
         previewCard.classList.remove('is-skeleton');
         if (previewArtworkWrapper) previewArtworkWrapper.classList.remove('skeleton');
@@ -1791,6 +1787,15 @@
         const badgesWrap = $('.preview-badges');
         if (badgesWrap) badgesWrap.classList.remove('skeleton');
         if (previewFooter) previewFooter.classList.remove('skeleton');
+
+        // Measure description overflow now that the skeleton is dismissed and visible
+        if (data.description && data.description.trim()) {
+            requestAnimationFrame(() => {
+                const isClampedOverflow = (previewDescriptionText.scrollHeight > previewDescriptionText.clientHeight + 4)
+                    || data.description.trim().length > 180;
+                previewDescriptionMore.style.display = isClampedOverflow ? 'inline-block' : 'none';
+            });
+        }
 
         // Show section
         previewSection.classList.add('visible');
