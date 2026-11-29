@@ -47,12 +47,15 @@ RUN pip install --no-cache-dir yt-dlp
 # ── Set up application directory ─────────────────────────────────────────────
 WORKDIR /app
 
-# ── Copy and prepare Wrapper ─────────────────────────────────────────────────
+# ── Copy and prepare Wrapper (patched for gVisor RNDGETENTCNT compatibility) ─
 COPY Wrapper/ Wrapper/
 RUN chmod +x Wrapper/wrapper 2>/dev/null || true && \
     chmod +x Wrapper/rootfs/system/bin/main 2>/dev/null || true && \
     chmod +x Wrapper/rootfs/system/bin/linker64 2>/dev/null || true && \
-    mkdir -p /app/Wrapper/rootfs/dev /app/Wrapper/rootfs/proc /app/Wrapper/rootfs/sys
+    mkdir -p /app/Wrapper/rootfs/dev /app/Wrapper/rootfs/proc /app/Wrapper/rootfs/sys && \
+    python3 -c "p='/app/Wrapper/rootfs/system/lib64/libc.so'; b=bytearray(open(p,'rb').read()); pat=bytes.fromhex('be0052048089efe82b80feff83f8ff7449'); i=b.find(pat); b[i+15:i+17]=(b'\x90\x90' if i!=-1 else b''); open(p,'wb').write(b) if i!=-1 else None" && \
+    ln -sfn /app/Wrapper/rootfs/system /system && \
+    ln -sfn /app/Wrapper/rootfs/data /data
 
 # ── Install gamdl package ────────────────────────────────────────────────────
 COPY pyproject.toml .
@@ -74,6 +77,8 @@ RUN chmod +x start.sh
 # ── Runtime configuration ────────────────────────────────────────────────────
 ENV PORT=8000
 ENV CLOUD_MODE=true
+ENV ANDROID_DATA=/data
+ENV ANDROID_ROOT=/system
 ENV LANG=C.UTF-8
 ENV LC_ALL=C.UTF-8
 ENV PYTHONIOENCODING=utf-8

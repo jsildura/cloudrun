@@ -782,20 +782,35 @@ def do_wrapper_restart() -> dict:
     os.makedirs(os.path.join(wrapper_dir, "rootfs", "proc"), exist_ok=True)
     os.makedirs(os.path.join(wrapper_dir, "rootfs", "sys"), exist_ok=True)
 
+    has_native = (
+        sys.platform != "win32"
+        and os.path.isfile("/system/bin/main")
+        and os.path.isfile("/system/bin/linker64")
+    )
     has_proot = shutil.which("proot") is not None and os.path.isfile(rootfs_main)
     has_wrapper = os.path.isfile(wrapper_bin)
 
     # 2. Check if the wrapper binaries exist
-    if not has_proot and not has_wrapper:
+    if not has_native and not has_proot and not has_wrapper:
         return {"success": False, "message": "Wrapper binary not found"}
 
     # 3. Start the wrapper in the background
     try:
-        log_file = open("/tmp/wrapper.log", "a") if sys.platform != "win32" else subprocess.DEVNULL
+        log_file = open("/tmp/wrapper.log", "w") if sys.platform != "win32" else subprocess.DEVNULL
         env = os.environ.copy()
         env["PROOT_NO_SECCOMP"] = "1"
+        env.setdefault("ANDROID_DATA", "/data")
+        env.setdefault("ANDROID_ROOT", "/system")
 
-        if has_proot:
+        if has_native:
+            try:
+                os.chmod("/system/bin/main", 0o755)
+                os.chmod("/system/bin/linker64", 0o755)
+            except Exception:
+                pass
+            cmd = ["/system/bin/main", "-H", "0.0.0.0"]
+            run_cwd = "/"
+        elif has_proot:
             try:
                 os.chmod(rootfs_main, 0o755)
                 os.chmod(os.path.join(wrapper_dir, "rootfs", "system", "bin", "linker64"), 0o755)
@@ -810,6 +825,7 @@ def do_wrapper_restart() -> dict:
                 "/system/bin/main",
                 "-H", "0.0.0.0",
             ]
+            run_cwd = wrapper_dir
         else:
             try:
                 os.chmod(wrapper_bin, 0o755)
@@ -821,10 +837,11 @@ def do_wrapper_restart() -> dict:
                 except Exception:
                     pass
             cmd = [wrapper_bin, "-H", "0.0.0.0"]
+            run_cwd = wrapper_dir
 
         subprocess.Popen(
             cmd,
-            cwd=wrapper_dir,
+            cwd=run_cwd,
             stdout=log_file,
             stderr=log_file,
             env=env,
@@ -838,6 +855,16 @@ def do_wrapper_restart() -> dict:
         time.sleep(0.5)
         if check_wrapper_healthy():
             return {"success": True, "message": "Wrapper restarted successfully"}
+        if sys.platform != "win32" and os.path.isfile("/tmp/wrapper.log"):
+            try:
+                wlog = open("/tmp/wrapper.log", "r", errors="ignore").read()
+                if "No Active Subscription" in wlog or "end lease code 3063" in wlog:
+                    return {
+                        "success": False,
+                        "message": "Wrapper Apple ID has no active Apple Music subscription (re-login Wrapper)",
+                    }
+            except Exception:
+                pass
 
     return {"success": False, "message": "Wrapper started but taking longer to initialize"}
 
