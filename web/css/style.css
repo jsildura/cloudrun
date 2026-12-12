@@ -2710,6 +2710,16 @@ a:focus-visible {
     white-space: nowrap;
 }
 
+.preview-track-key-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+    opacity: 0.6;
+    flex-shrink: 0;
+    margin-right: 4px;
+}
+
 .preview-track-duration {
     font-size: 0.75rem;
     color: var(--text-muted);
@@ -2741,8 +2751,9 @@ a:focus-visible {
     color: var(--error);
 }
 
-/* While a live status badge is showing, hide the static duration */
-.preview-track-item.has-status .preview-track-duration {
+/* While a live status badge is showing, hide the static duration and key icon */
+.preview-track-item.has-status .preview-track-duration,
+.preview-track-item.has-status .preview-track-key-icon {
     display: none;
 }
 

@@ -91,6 +91,7 @@ class PreviewTrack(BaseModel):
     is_video: bool = False
     has_dolby_atmos: bool = False
     is_lossless: bool = False
+    has_session_key_ids: bool | None = None
     preview_url: str = ""
 
 class PreviewResponse(BaseModel):

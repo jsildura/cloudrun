@@ -5,12 +5,15 @@ with real-time progress tracking via SSE broadcast.
 """
 
 import asyncio
+import base64
 import ctypes
 import gc
 import hashlib
+import json
 import logging
 import os
 import random
+import re
 import shutil
 import tempfile
 import time
@@ -19,6 +22,9 @@ import uuid
 import zipfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+
+import httpx
+import m3u8
 
 from gamdl.api import AppleMusicApi, ItunesApi
 from gamdl.downloader import (
@@ -50,9 +56,101 @@ from gamdl.downloader.constants import (
     PLAYLIST_MEDIA_TYPE,
     VALID_URL_PATTERN,
 )
+from gamdl.interface.constants import SONG_CODEC_REGEX_MAP
 from gamdl.utils import GamdlError
 
 from .audio_verifier import IntegrityVerificationError, verify_media_file
+
+_MAX_PREVIEW_KEY_CHECK_TRACKS = 60
+_PREVIEW_M3U8_TIMEOUT_S = 5.0
+_PREVIEW_M3U8_CONCURRENCY = 10
+
+
+def _extract_has_session_key_ids(m3u8_text: str, song_codec: str) -> bool:
+    """Inspect an enhanced HLS master playlist for AUDIO-SESSION-KEY-IDS."""
+    m3u8_data = m3u8.loads(m3u8_text).data
+
+    asset_metadata: dict = {}
+    for item in m3u8_data.get("session_data", []):
+        if item.get("data_id") == "com.apple.hls.audioAssetMetadata" and item.get("value"):
+            try:
+                decoded = base64.b64decode(item["value"]).decode("utf-8")
+                parsed = json.loads(decoded)
+                if isinstance(parsed, dict):
+                    asset_metadata = parsed
+            except Exception:
+                asset_metadata = {}
+            break
+
+    if not asset_metadata:
+        return False
+
+    codec_regex = SONG_CODEC_REGEX_MAP.get(song_codec)
+    if codec_regex:
+        pattern = re.compile(codec_regex)
+        matching = [
+            p
+            for p in m3u8_data.get("playlists", [])
+            if pattern.fullmatch((p.get("stream_info") or {}).get("audio") or "")
+        ]
+        if not matching:
+            return False
+        best = max(
+            matching,
+            key=lambda p: (p.get("stream_info") or {}).get("average_bandwidth") or 0,
+        )
+        variant_id = (best.get("stream_info") or {}).get("audio")
+        meta = asset_metadata.get(variant_id)
+        return bool(isinstance(meta, dict) and meta.get("AUDIO-SESSION-KEY-IDS"))
+
+    return any(
+        bool(isinstance(meta, dict) and meta.get("AUDIO-SESSION-KEY-IDS"))
+        for meta in asset_metadata.values()
+    )
+
+
+async def _check_tracks_session_key_ids(
+    tracks_data: list[dict], song_codec: str
+) -> list[bool | None]:
+    """Concurrently check track enhancedHls playlists for AUDIO-SESSION-KEY-IDS."""
+    results: list[bool | None] = [None] * len(tracks_data)
+    targets: list[tuple[int, str]] = []
+
+    for idx, track in enumerate(tracks_data):
+        if idx >= _MAX_PREVIEW_KEY_CHECK_TRACKS:
+            break
+        if track.get("type") == "music-videos":
+            continue
+        enhanced_hls = (
+            (track.get("attributes") or {})
+            .get("extendedAssetUrls", {})
+            .get("enhancedHls")
+        )
+        if not enhanced_hls:
+            results[idx] = False
+            continue
+        targets.append((idx, enhanced_hls))
+
+    if not targets:
+        return results
+
+    sem = asyncio.Semaphore(_PREVIEW_M3U8_CONCURRENCY)
+    async with httpx.AsyncClient(timeout=_PREVIEW_M3U8_TIMEOUT_S) as client:
+
+        async def _probe(track_idx: int, m3u8_url: str) -> None:
+            async with sem:
+                try:
+                    resp = await client.get(m3u8_url)
+                    if resp.status_code == 200 and resp.text:
+                        results[track_idx] = _extract_has_session_key_ids(
+                            resp.text, song_codec
+                        )
+                except Exception:
+                    pass
+
+        await asyncio.gather(*(_probe(idx, u) for idx, u in targets))
+
+    return results
 from .config import ServerConfig
 from .models import DownloadJob, DownloadStage, PreviewResponse, PreviewTrack, TrackProgress
 
@@ -717,7 +815,7 @@ class DownloadManager:
         )
 
         # --- Cache logic ---
-        cache_key = f"{url}:{config.exclude_videos}"
+        cache_key = f"{url}:{config.exclude_videos}:{config.song_codec}"
 
         # Cleanup expired entries
         now = time.time()
@@ -821,6 +919,7 @@ class DownloadManager:
             song_audio_traits = attrs.get("audioTraits", [])
             song_previews = attrs.get("previews", [])
             song_preview_url = song_previews[0].get("url", "") if song_previews else ""
+            key_flags = await _check_tracks_session_key_ids([data], config.song_codec)
             tracks.append(PreviewTrack(
                 track_number=1,
                 title=attrs.get("name", "Unknown"),
@@ -829,6 +928,7 @@ class DownloadManager:
                 is_explicit=attrs.get("contentRating", "") == "explicit",
                 has_dolby_atmos="atmos" in song_audio_traits,
                 is_lossless="lossless" in song_audio_traits or "hi-res-lossless" in song_audio_traits,
+                has_session_key_ids=key_flags[0],
                 preview_url=song_preview_url,
             ))
         else:
@@ -841,6 +941,10 @@ class DownloadManager:
                 tracks_data = [
                     t for t in tracks_data if t.get("type") != "music-videos"
                 ]
+
+            key_flags = await _check_tracks_session_key_ids(
+                tracks_data, config.song_codec
+            )
 
             for i, track in enumerate(tracks_data):
                 t_attrs = track.get("attributes", {})
@@ -858,6 +962,7 @@ class DownloadManager:
                     is_video=track.get("type") == "music-videos",
                     has_dolby_atmos="atmos" in t_audio_traits,
                     is_lossless="lossless" in t_audio_traits or "hi-res-lossless" in t_audio_traits,
+                    has_session_key_ids=key_flags[i],
                     preview_url=t_preview_url,
                 ))
 
