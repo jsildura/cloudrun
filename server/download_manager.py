@@ -278,6 +278,14 @@ class DownloadManager:
                     "Legacy codec '%s' selected — overriding use_wrapper to False",
                     config.song_codec,
                 )
+        elif effective_use_wrapper and config.song_codec != "alac":
+            from . import api_routes
+            if not api_routes.check_wrapper_healthy():
+                effective_use_wrapper = False
+                logger.info(
+                    "Wrapper offline for codec '%s' — falling back to built-in Widevine CDM",
+                    config.song_codec,
+                )
 
         base_downloader = AppleMusicBaseDownloader(
             output_path=output_path,

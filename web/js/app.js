@@ -498,6 +498,7 @@
                 if (restartBtn) restartBtn.style.display = 'none';
                 if (authBtnLabel) authBtnLabel.textContent = 'Account';
             } else {
+                wrapperCheckbox.checked = false;
                 wrapperCheckbox.disabled = true;
                 wrapperStatusDot.className = 'wrapper-status-dot offline';
                 wrapperStatusDot.title = 'Wrapper is not reachable';
@@ -507,6 +508,7 @@
         } catch (e) {
             _wrapperAvailable = false;
             _wrapperAccountEmail = null;
+            wrapperCheckbox.checked = false;
             wrapperCheckbox.disabled = true;
             wrapperStatusDot.className = 'wrapper-status-dot offline';
             wrapperStatusDot.title = 'Wrapper is not reachable';
