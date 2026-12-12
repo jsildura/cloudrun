@@ -114,8 +114,30 @@ async def _wrapper_watchdog_loop() -> None:
         try:
             # Skip watchdog checks while user is completing interactive Wrapper login / 2FA
             import time as _time
-            if _time.time() - getattr(api_routes, "_wrapper_login_in_progress", 0.0) < 90:
+            login_proc = getattr(api_routes, "_wrapper_login_proc", None)
+            if (
+                _time.time() - getattr(api_routes, "_wrapper_login_in_progress", 0.0) < 180
+                or (login_proc is not None and login_proc.poll() is None)
+            ):
                 continue
+
+            # If Wrapper already exited from a broken/unauthenticated session (SIGSEGV / No Active Subscription),
+            # do not spam restarts every 2 minutes until user signs in cleanly.
+            if os.path.isfile("/tmp/wrapper.log"):
+                try:
+                    with open("/tmp/wrapper.log", "r", errors="ignore") as _wf:
+                        _wlog = _wf.read()
+                    if (
+                        "Fatal signal" in _wlog
+                        or "No Active Subscription" in _wlog
+                        or "end lease code 3063" in _wlog
+                    ):
+                        if not await asyncio.get_event_loop().run_in_executor(
+                            None, api_routes.check_wrapper_healthy
+                        ):
+                            continue
+                except Exception:
+                    pass
 
             # Run synchronous health check in thread executor
             is_healthy = await asyncio.get_event_loop().run_in_executor(

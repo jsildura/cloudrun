@@ -20,7 +20,7 @@ def _get_decrypt_semaphore() -> asyncio.Semaphore:
     loop = asyncio.get_running_loop()
     sem = _DECRYPT_SEMAPHORES.get(loop)
     if sem is None:
-        limit = max(1, int(os.environ.get("WRAPPER_DECRYPT_CONCURRENCY", "2")))
+        limit = max(1, int(os.environ.get("WRAPPER_DECRYPT_CONCURRENCY", "1")))
         sem = asyncio.Semaphore(limit)
         _DECRYPT_SEMAPHORES[loop] = sem
     return sem
