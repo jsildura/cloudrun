@@ -1039,7 +1039,12 @@
                 t => t.stage === 'done' && (t.file_path || t.synced_lyrics_file_path)
             );
             if (!hasDoneFiles) {
+                _activeJobs.delete(job.job_id);
                 if (isFocusedPreview) {
+                    const failedMsg = job.tracks?.find(t => t.error_message)?.error_message
+                        || job.error_message
+                        || 'Download failed.';
+                    setStatusText(failedMsg);
                     previewDownloadBtn.disabled = false;
                     _focusedJobId = null;
                     setUrlInputEnabled(true);
@@ -1049,6 +1054,7 @@
             try {
                 updateFetchStatus('Preparing download…', 100);
                 const info = await api.createZipTicket(job.job_id);
+                _activeJobs.delete(job.job_id);
                 const downloadUrl = info.direct_url
                     || `${api.baseUrl}${info.path}?ticket=${encodeURIComponent(info.ticket)}`;
                 const filename = info.filename || 'download.zip';
@@ -1069,9 +1075,11 @@
                 recordJobHistory(job, isFocusedPreview);
                 return;
             } catch (err) {
+                _activeJobs.delete(job.job_id);
                 console.warn('[App] Streaming ZIP setup failed, trying fallback:', err);
                 toast(`Failed to prepare download: ${err.message}`, 'error');
                 if (isFocusedPreview) {
+                    setStatusText(err.message || 'Failed to prepare download.');
                     previewDownloadBtn.disabled = false;
                     _focusedJobId = null;
                     setUrlInputEnabled(true);
