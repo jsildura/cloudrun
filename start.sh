@@ -194,9 +194,19 @@ fi
 
 # Start auto-cleanup for old download temp files (every 5 minutes)
 CLEAN_DIR="${TMPDIR:-/tmp}"
-echo "[2/2] Starting auto-cleanup (cleaning $CLEAN_DIR/gamdl_* older than 15 min, every 5 min)..."
+echo "[2/2] Starting auto-cleanup (cleaning stale $CLEAN_DIR/gamdl_* older than 60 min, every 5 min)..."
 (while true; do
-    find "$CLEAN_DIR" /tmp -maxdepth 1 -type d -name 'gamdl_*' -mmin +15 -exec rm -rf {} + 2>/dev/null
+    for d in "$CLEAN_DIR"/gamdl_* /tmp/gamdl_*; do
+        [ -d "$d" ] || continue
+        base=$(basename "$d")
+        case "$base" in
+            gamdl_latest_*) continue ;;
+        esac
+        # Skip if the directory or any file inside was modified within the last 60 minutes
+        if [ -z "$(find "$d" -mmin -60 -print -quit 2>/dev/null)" ]; then
+            rm -rf "$d" 2>/dev/null || true
+        fi
+    done
     sleep 300
 done) &
 

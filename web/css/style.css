@@ -2361,6 +2361,17 @@ a:focus-visible {
     text-decoration: underline;
 }
 
+.status-save-link {
+    color: var(--accent);
+    font-weight: 600;
+    text-decoration: underline;
+    margin-left: 4px;
+}
+
+.status-save-link:hover {
+    opacity: 0.85;
+}
+
 /* Format badges (Dolby Atmos, Lossless) */
 .format-badge {
     display: inline-flex;

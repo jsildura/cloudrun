@@ -5,11 +5,25 @@ This is a modified version of https://github.com/sn0wst0rm/st0rmMusicPlayer/blob
 import asyncio
 import io
 import logging
+import os
 import struct
 from dataclasses import dataclass, field
 from typing import BinaryIO, List, Optional
+from weakref import WeakKeyDictionary
 
 logger = logging.getLogger(__name__)
+
+_DECRYPT_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+
+
+def _get_decrypt_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _DECRYPT_SEMAPHORES.get(loop)
+    if sem is None:
+        limit = max(1, int(os.environ.get("WRAPPER_DECRYPT_CONCURRENCY", "2")))
+        sem = asyncio.Semaphore(limit)
+        _DECRYPT_SEMAPHORES[loop] = sem
+    return sem
 
 # Pre-fetch key used for first sample description
 PREFETCH_KEY = "skd://itunes.apple.com/P000000000/s1/e1"
@@ -1571,23 +1585,22 @@ async def decrypt_file(
     progress_callback=None,
 ) -> None:
     """Decrypt an encrypted MP4 file via Wrapper using disk-backed streaming."""
-    import os
-
     logger.debug(f"Decrypting {input_path} -> {output_path}")
 
     song_refs = await asyncio.to_thread(extract_song_refs, input_path)
     mdat_tmp_path = f"{output_path}.mdat.tmp"
 
     try:
-        mdat_total_size = await decrypt_samples_to_file(
-            wrapper_ip,
-            track_id,
-            fairplay_key,
-            input_path,
-            song_refs.samples,
-            mdat_tmp_path,
-            progress_callback,
-        )
+        async with _get_decrypt_semaphore():
+            mdat_total_size = await decrypt_samples_to_file(
+                wrapper_ip,
+                track_id,
+                fairplay_key,
+                input_path,
+                song_refs.samples,
+                mdat_tmp_path,
+                progress_callback,
+            )
         await asyncio.to_thread(
             write_decrypted_m4a_from_file,
             output_path,

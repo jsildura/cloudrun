@@ -24,6 +24,7 @@ __pycache__
 !.dockerignore
 !uv.lock
 !docs
+!deploy
 !firestore.rules
 !firebase.json
 !PRODUCT.md

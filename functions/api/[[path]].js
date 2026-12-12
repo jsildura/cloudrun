@@ -54,6 +54,31 @@ export async function onRequest(context) {
     try {
         const response = await fetch(proxyRequest);
 
+        // Enrich zip-ticket responses with direct backend URL so large multi-GB ZIP
+        // downloads stream directly from the backend VM without Worker buffering/limits.
+        if (
+            request.method === 'POST' &&
+            /^\/api\/downloads\/[^/]+\/zip-ticket$/.test(url.pathname) &&
+            response.ok
+        ) {
+            const data = await response.json();
+            if (data.path && data.ticket) {
+                const direct = new URL(data.path, backendUrl);
+                direct.searchParams.set('ticket', data.ticket);
+                data.direct_url = direct.toString();
+            }
+            const headersOut = new Headers(response.headers);
+            headersOut.delete('content-length');
+            headersOut.set('content-type', 'application/json');
+            const originHeader = request.headers.get('Origin') || '*';
+            headersOut.set('Access-Control-Allow-Origin', originHeader);
+            headersOut.set('Access-Control-Allow-Credentials', 'true');
+            return new Response(JSON.stringify(data), {
+                status: response.status,
+                headers: headersOut,
+            });
+        }
+
         // Clone response and add CORS headers for the frontend
         const proxyResponse = new Response(response.body, response);
         const originHeader = request.headers.get('Origin') || '*';

@@ -947,14 +947,75 @@
     }
 
     /**
+     * Trigger a native browser download from a streaming server URL.
+     */
+    function triggerDownloadUrl(url, filename) {
+        const a = document.createElement('a');
+        a.href = url;
+        if (filename) a.download = filename;
+        a.rel = 'noopener';
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+    }
+
+    function showSaveReadyToast(filename, downloadUrl) {
+        const container = $('#toast-container');
+        if (!container) return;
+        const el = document.createElement('div');
+        el.className = 'toast success';
+        el.innerHTML = `<div>Ready: ${escapeHtml(filename)}</div><div style="margin-top: 4px"><a href="${escapeHtml(downloadUrl)}" download="${escapeHtml(filename)}" style="color: #fff; text-decoration: underline; font-weight: 600">Save ZIP</a></div>`;
+        container.appendChild(el);
+        setTimeout(() => {
+            el.classList.add('out');
+            setTimeout(() => el.remove(), 300);
+        }, 12000);
+    }
+
+    function recordJobHistory(job, isFocusedPreview) {
+        if (typeof addDownloadHistory !== 'function') return;
+        const mediaType = (isFocusedPreview && _previewMediaType)
+            || job.media_type
+            || (job.tracks?.length === 1 ? 'song' : 'album');
+        const typeLabel = mediaType === 'song' ? 'Track'
+            : mediaType === 'playlist' ? 'Playlist'
+                : mediaType === 'music-video' ? 'Music Video'
+                    : 'Album';
+        const userCfg = loadLocalSettings();
+        const historyItem = {
+            title: (isFocusedPreview ? previewTitle?.textContent?.trim() : '')
+                || job.title
+                || job.tracks?.[0]?.album
+                || job.tracks?.[0]?.title
+                || 'Unknown',
+            artist: (isFocusedPreview ? previewArtist?.textContent?.trim() : '')
+                || job.artist
+                || job.tracks?.[0]?.artist
+                || 'Unknown',
+            type: typeLabel,
+            codec: getCodecLabel(userCfg.song_codec),
+            date: new Date().toLocaleDateString() + ' ' +
+                new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        };
+        addDownloadHistory(historyItem).then(() => {
+            setTimeout(() => refreshLatestDownloadInfo(), 1000);
+        }).catch(err =>
+            console.warn('[App] History save failed:', err)
+        );
+        setTimeout(() => refreshLatestDownloadInfo(), 1500);
+        incrementDownloadCount().catch(err =>
+            console.warn('[App] Stats update failed:', err)
+        );
+    }
+
+    /**
      * Auto-save completed job files.
-     * Blobs are pre-fetched in background; once the job is done this function
-     * waits for all blobs, optionally ZIP-compresses them, then triggers the
-     * browser's native save dialog automatically — no extra click needed.
+     * For server-local downloads, requests a streaming ZIP ticket so the browser's
+     * native download manager streams straight from disk with zero JS RAM.
+     * Falls back to JSZip only when tracks are hosted externally (R2/B2).
      */
     async function prepareSaveLink(job) {
-        // Only the focused preview job may drive the status bar / borrow preview
-        // metadata. Background & batch jobs report solely through their own card.
         const isFocusedPreview = previewSection.classList.contains('visible')
             && job.job_id === _focusedJobId;
         const totalTracks = job.tracks ? job.tracks.length : 0;
@@ -966,6 +1027,54 @@
                     ? `<div class="status-progress-bar processing"><div class="status-progress-fill" style="transform: scaleX(${scaleVal}); --progress: ${scaleVal};"></div></div>`
                     : '';
                 setStatus(`<span class="status-text">${escapeHtml(text)}</span>${progressBar}`);
+            }
+        }
+
+        const hasExternalCloudUrls = (job.tracks || []).some(t => Boolean(t.download_url));
+
+        if (!hasExternalCloudUrls) {
+            const hasDoneFiles = (job.tracks || []).some(
+                t => t.stage === 'done' && (t.file_path || t.synced_lyrics_file_path)
+            );
+            if (!hasDoneFiles) {
+                if (isFocusedPreview) {
+                    previewDownloadBtn.disabled = false;
+                    _focusedJobId = null;
+                    setUrlInputEnabled(true);
+                }
+                return;
+            }
+            try {
+                updateFetchStatus('Preparing download…', 100);
+                const info = await api.createZipTicket(job.job_id);
+                const downloadUrl = info.direct_url
+                    || `${api.baseUrl}${info.path}?ticket=${encodeURIComponent(info.ticket)}`;
+                const filename = info.filename || 'download.zip';
+
+                triggerDownloadUrl(downloadUrl, filename);
+
+                if (isFocusedPreview) {
+                    setStatus(
+                        `<span class="status-text saved"><span class="status-saved-check">✓</span> ${escapeHtml(filename)} ready — <a class="status-save-link" href="${escapeHtml(downloadUrl)}" download="${escapeHtml(filename)}">Save</a></span>`
+                    );
+                    previewDownloadBtn.disabled = false;
+                    _focusedJobId = null;
+                    setUrlInputEnabled(true);
+                } else {
+                    showSaveReadyToast(filename, downloadUrl);
+                }
+
+                recordJobHistory(job, isFocusedPreview);
+                return;
+            } catch (err) {
+                console.warn('[App] Streaming ZIP setup failed, trying fallback:', err);
+                toast(`Failed to prepare download: ${err.message}`, 'error');
+                if (isFocusedPreview) {
+                    previewDownloadBtn.disabled = false;
+                    _focusedJobId = null;
+                    setUrlInputEnabled(true);
+                }
+                return;
             }
         }
 
@@ -1261,33 +1370,7 @@
             });
 
             // ── Record download to Firestore (fire-and-forget) ──
-            if (typeof addDownloadHistory === 'function') {
-                const mediaType = (isFocusedPreview && _previewMediaType)
-                    || job.media_type
-                    || (job.tracks?.length === 1 ? 'song' : 'album');
-                const typeLabel = mediaType === 'song' ? 'Track'
-                    : mediaType === 'playlist' ? 'Playlist'
-                        : mediaType === 'music-video' ? 'Music Video'
-                            : 'Album';
-                const userCfg = loadLocalSettings();
-                const historyItem = {
-                    title: (isFocusedPreview ? previewTitle?.textContent?.trim() : '') || job.tracks?.[0]?.title || 'Unknown',
-                    artist: (isFocusedPreview ? previewArtist?.textContent?.trim() : '') || job.tracks?.[0]?.artist || 'Unknown',
-                    type: typeLabel,
-                    codec: getCodecLabel(userCfg.song_codec),
-                    date: new Date().toLocaleDateString() + ' ' +
-                        new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-                };
-                addDownloadHistory(historyItem).then(() => {
-                    setTimeout(() => refreshLatestDownloadInfo(), 1000);
-                }).catch(err =>
-                    console.warn('[App] History save failed:', err)
-                );
-                setTimeout(() => refreshLatestDownloadInfo(), 1500);
-                incrementDownloadCount().catch(err =>
-                    console.warn('[App] Stats update failed:', err)
-                );
-            }
+            recordJobHistory(job, isFocusedPreview);
         } catch (err) {
             console.error('[App] Failed to package and save job:', err);
             toast('Failed to save download: ' + (err.message || 'Unknown error'), 'error');
@@ -2152,8 +2235,9 @@
             }
         } else if (stage === 'done') {
             if (_activeJobs.has(job.job_id)) {
-                const willZip = (job.tracks || []).length > 1;
-                headerText = willZip ? 'Compressing 0%…' : 'Saving…';
+                const usesExternalCloud = (job.tracks || []).some(t => Boolean(t.download_url));
+                const willZip = usesExternalCloud && (job.tracks || []).length > 1;
+                headerText = willZip ? 'Compressing 0%…' : 'Preparing download…';
                 progressPct = willZip ? 0 : 100;
             } else {
                 headerText = 'Done.';
@@ -2485,7 +2569,7 @@
             _focusedJobId = job.job_id;
             jobs[job.job_id] = job;
             fetchSystemStats(true);
-            // Preview stays visible — status container shows progress
+            setUrlInputEnabled(true);  // Allow queuing another album concurrently
         } catch (e) {
             scheduleIdleEventStreamDisconnect();
             toast(e.message || 'Download failed', 'error');
@@ -3247,9 +3331,10 @@
         // Only process blob fetching and auto-save for jobs started in this session
         if (!_activeJobs.has(data.job_id)) return;
 
-        // Fetch blob for each track that just completed
-        if (data.tracks) {
-            // Track whether we already triggered a cover fetch for this job
+        // Pre-fetch blobs in JS only when tracks use external signed URLs (R2/B2 mode);
+        // server-local downloads stream via /api/downloads/{job_id}/zip instead.
+        const usesExternalCloud = Array.isArray(data.tracks) && data.tracks.some(t => Boolean(t.download_url));
+        if (usesExternalCloud && data.tracks) {
             if (!_coverBlobPromises[data.job_id]) _coverBlobPromises[data.job_id] = {};
             const isPlaylist = data.media_type === 'playlist';
             const albumCoverFetched = Object.keys(_coverBlobPromises[data.job_id]).length > 0;
@@ -3294,6 +3379,13 @@
                 })();
                 _coverBlobPromises[data.job_id]['playlist_cover'] = playlistCoverPromise;
             }
+        } else if (data.tracks) {
+            data.tracks.forEach((track, i) => {
+                const prevTrack = prevJob?.tracks?.[i];
+                if (track.stage === 'error' && prevTrack?.stage !== 'error' && track.error_message) {
+                    toast(`${track.title || 'Track'}: ${track.error_message}`, 'error');
+                }
+            });
         }
 
         // Prepare native download link when entire job is done

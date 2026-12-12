@@ -59,6 +59,11 @@ class ServerConfig:
     date_tag_template: str = "%Y-%m-%dT%H:%M:%SZ"
     exclude_tags: list[str] = field(default_factory=list)
     truncate: int | None = None
+    disc_folder_enabled: bool = True
+    disc_folder_label: str = "Disc"
+    compressed_album_template: str = "{album} - {album_artist}"
+    compressed_single_template: str = "{title} - {album_artist}"
+    compressed_playlist_template: str = "{playlist} - {album_artist}"
 
     # Song options
     song_codec: str = "aac-legacy"

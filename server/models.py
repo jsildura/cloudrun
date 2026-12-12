@@ -69,6 +69,10 @@ class DownloadJob(BaseModel):
     current_track: int = 0
     total_tracks: int = 0
     error_message: str | None = None
+    media_type: str = ""
+    title: str = ""
+    artist: str = ""
+    playlist_cover_path: str | None = None
     animated_artwork_paths: list[str] = []
     animated_artwork_urls: list[str] = []
     selected_tracks: list[int] | None = None
@@ -144,6 +148,11 @@ class ConfigUpdate(BaseModel):
     date_tag_template: str | None = None
     exclude_tags: list[str] | None = None
     truncate: int | None = None
+    disc_folder_enabled: bool | None = None
+    disc_folder_label: str | None = None
+    compressed_album_template: str | None = None
+    compressed_single_template: str | None = None
+    compressed_playlist_template: str | None = None
     song_codec: str | None = None
     codec_fallback: str | None = None
     verify_integrity: str | None = None

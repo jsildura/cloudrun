@@ -142,6 +142,12 @@ class GamdlApi {
         });
     }
 
+    async createZipTicket(jobId) {
+        return this._fetch(`/api/downloads/${jobId}/zip-ticket`, {
+            method: 'POST',
+        });
+    }
+
     // ── Config ────────────────────────────────────────────────────────────
 
     async getConfig() {

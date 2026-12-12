@@ -8,6 +8,7 @@ in-memory per-IP rate limiting.
 import asyncio
 import hashlib
 import logging
+import secrets
 import time
 from collections import defaultdict
 
@@ -21,7 +22,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 
 from .config import ServerConfig, load_config, save_config
 from .download_manager import DownloadManager
@@ -44,6 +45,11 @@ from .models import (
 )
 from .reserve_cookies import ReserveCookiesManager
 from .storage import CloudStorage
+from .streaming_zip import (
+    build_content_disposition,
+    build_zip_stream,
+    inspect_job_archive,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,12 +66,78 @@ cloud_storage: CloudStorage | None = None
 # ── Reserve cookies manager instance (set by main.py at startup) ──────────────
 reserve_manager: ReserveCookiesManager | None = None
 
+# ── Short-lived reusable download tickets for streaming ZIP transfers ─────────
+_ZIP_TICKET_TTL = 900  # 15 minutes (matches deferred cleanup)
+_zip_tickets: dict[str, tuple[str, str, float]] = {}  # ticket -> (token_hash, job_id, expires_at)
+
 # ── Simple in-memory per-IP rate limiter ──────────────────────────────────────
 _rate_limits: dict[str, list[float]] = defaultdict(list)
 MAX_REQUESTS_PER_MINUTE = 120
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
+
+def _prune_zip_tickets() -> None:
+    now = time.time()
+    expired = [t for t, (_, _, exp) in _zip_tickets.items() if exp <= now]
+    for t in expired:
+        _zip_tickets.pop(t, None)
+
+
+def _is_dm_busy(dm: DownloadManager) -> bool:
+    if any(t and not t.done() for t in dm._job_tasks.values()):
+        return True
+    if any(count > 0 for count in dm._active_zip_streams.values()):
+        return True
+    return any(
+        j.stage in (
+            DownloadStage.QUEUED,
+            DownloadStage.PARSING,
+            DownloadStage.PREPARING,
+            DownloadStage.DOWNLOADING,
+            DownloadStage.REMUXING,
+            DownloadStage.TAGGING,
+            DownloadStage.VERIFYING,
+        )
+        for j in dm.jobs.values()
+    )
+
+
+def _resolve_zip_auth(job_id: str, request: Request) -> tuple[str, DownloadManager]:
+    ticket = request.query_params.get("ticket", "").strip()
+    if ticket:
+        entry = _zip_tickets.get(ticket)
+        if not entry:
+            raise HTTPException(status_code=403, detail="Invalid or expired download ticket")
+        token_hash, ticket_job_id, expires_at = entry
+        if time.time() > expires_at:
+            _zip_tickets.pop(ticket, None)
+            raise HTTPException(status_code=403, detail="Invalid or expired download ticket")
+        if ticket_job_id != job_id:
+            raise HTTPException(status_code=403, detail="Download ticket does not match job")
+        dm = _user_managers.get(token_hash)
+        if not dm:
+            raise HTTPException(status_code=404, detail="Job not found")
+        _user_last_access[token_hash] = time.time()
+        return token_hash, dm
+
+    token = _extract_token(request)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()[:16]
+    return token_hash, _get_user_dm(token)
+
+
+def _guess_media_type(filename: str) -> str:
+    ext = Path(filename).suffix.lower()
+    if ext == ".zip":
+        return "application/zip"
+    if ext in (".m4a", ".aac"):
+        return "audio/mp4"
+    if ext in (".m4v", ".mp4"):
+        return "video/mp4"
+    if ext == ".flac":
+        return "audio/flac"
+    return "application/octet-stream"
 
 
 def _extract_token(request: Request) -> str:
@@ -95,16 +167,7 @@ def _get_user_dm(token: str) -> DownloadManager:
     for k in stale_keys:
         dm = _user_managers.get(k)
         if dm:
-            has_active = any(
-                j.stage in (
-                    DownloadStage.QUEUED,
-                    DownloadStage.PARSING,
-                    DownloadStage.PREPARING,
-                    DownloadStage.DOWNLOADING,
-                )
-                for j in dm.jobs.values()
-            )
-            if has_active:
+            if _is_dm_busy(dm):
                 # Update timestamp to prevent re-checking
                 _user_last_access[k] = now + 300  # Extend by 5 min
                 continue
@@ -146,7 +209,8 @@ def _get_current_config() -> ServerConfig:
 
 
 ALLOWED_USER_FIELDS = {
-    "song_codec", "codec_fallback", "synced_lyrics_format", "no_synced_lyrics",
+    "song_codec", "codec_fallback", "verify_integrity", "verify_silence",
+    "synced_lyrics_format", "no_synced_lyrics",
     "synced_lyrics_only", "save_synced_lyrics", "music_video_resolution",
     "exclude_videos", "cover_format", "cover_size", "save_cover",
     "save_animated_artwork", "save_playlist", "playlist_mode", "overwrite",
@@ -157,6 +221,9 @@ ALLOWED_USER_FIELDS = {
     "single_disc_file_template", "multi_disc_file_template",
     "playlist_file_template", "date_tag_template", "exclude_tags",
     "truncate", "use_album_date", "fetch_extra_tags",
+    "disc_folder_enabled", "disc_folder_label",
+    "compressed_album_template", "compressed_single_template",
+    "compressed_playlist_template",
     "music_video_codec_priority", "music_video_remux_format",
     "uploaded_video_quality",
 }
@@ -594,12 +661,18 @@ async def run_periodic_cleanup() -> None:
     for key, dm in list(_user_managers.items()):
         dm._evict_stale_jobs()
 
+    _prune_zip_tickets()
+
     # 2. Evict stale user managers (no API activity for 30+ min)
     stale_keys = [
         k for k, ts in _user_last_access.items()
         if now - ts > _USER_MANAGER_TTL
     ]
     for k in stale_keys:
+        dm = _user_managers.get(k)
+        if dm and _is_dm_busy(dm):
+            _user_last_access[k] = now + 300
+            continue
         dm = _user_managers.pop(k, None)
         if dm:
             for jid in list(dm._job_temp_dirs.keys()):
@@ -1480,9 +1553,103 @@ async def serve_file(file_path: str, request: Request):
     )
 
 
-# ── Save to device ────────────────────────────────────────────────────────────
-# ZIP compression is now handled client-side via JSZip.
-# Only the individual track endpoint is needed.
+# ── Save to device & Streaming ZIP ───────────────────────────────────────────
+
+
+@router.post("/downloads/{job_id}/zip-ticket")
+async def create_zip_ticket(job_id: str, request: Request) -> dict:
+    """Issue a short-lived reusable ticket for native browser streaming download."""
+    _check_rate_limit(request)
+    token = _extract_token(request)
+    dm = _get_user_dm(token)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()[:16]
+
+    job = dm.jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    cfg = dm._job_configs.get(job_id) or _get_current_config()
+    entries, filename, is_zip = inspect_job_archive(
+        job, dm._job_temp_dirs.get(job_id), cfg
+    )
+    if not entries:
+        raise HTTPException(
+            status_code=404,
+            detail="No local download files available for streaming",
+        )
+
+    _prune_zip_tickets()
+    ticket = secrets.token_urlsafe(24)
+    _zip_tickets[ticket] = (token_hash, job_id, time.time() + _ZIP_TICKET_TTL)
+    dm.extend_zip_grace(job_id, _ZIP_TICKET_TTL)
+
+    return {
+        "ticket": ticket,
+        "path": f"/api/downloads/{job_id}/zip",
+        "filename": filename,
+        "is_zip": is_zip,
+    }
+
+
+@router.api_route("/downloads/{job_id}/zip", methods=["GET", "HEAD"])
+async def stream_job_zip(job_id: str, request: Request):
+    """Stream an album/playlist ZIP (or single file) directly from server disk."""
+    _check_rate_limit(request)
+    _, dm = _resolve_zip_auth(job_id, request)
+
+    job = dm.jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    cfg = dm._job_configs.get(job_id) or _get_current_config()
+    entries, filename, is_zip = inspect_job_archive(
+        job, dm._job_temp_dirs.get(job_id), cfg
+    )
+    if not entries:
+        raise HTTPException(status_code=404, detail="Download files no longer available")
+
+    disposition = build_content_disposition(filename)
+
+    if not is_zip:
+        single_path = Path(entries[0][1])
+        headers = {
+            "Content-Disposition": disposition,
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-store",
+            "Access-Control-Expose-Headers": "Content-Disposition, Content-Length, Content-Type, Accept-Ranges",
+        }
+        if request.method == "HEAD":
+            headers["Content-Length"] = str(single_path.stat().st_size)
+            return Response(status_code=200, headers=headers)
+        return FileResponse(
+            path=str(single_path),
+            filename=None,
+            media_type=_guess_media_type(filename),
+            headers=headers,
+        )
+
+    zs, total_size = build_zip_stream(entries)
+    headers = {
+        "Content-Length": str(total_size),
+        "Content-Disposition": disposition,
+        "Cache-Control": "no-store",
+        "Access-Control-Expose-Headers": "Content-Disposition, Content-Length, Content-Type",
+    }
+    if request.method == "HEAD":
+        return Response(status_code=200, headers=headers)
+
+    def iter_zip():
+        dm.begin_zip_stream(job_id)
+        try:
+            yield from zs
+        finally:
+            dm.end_zip_stream(job_id)
+
+    return StreamingResponse(
+        iter_zip(),
+        media_type="application/zip",
+        headers=headers,
+    )
 
 
 

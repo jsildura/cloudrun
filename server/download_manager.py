@@ -112,6 +112,11 @@ class DownloadManager:
         self._job_download_queues: dict[str, list] = {}  # job_id -> cached download queue
         self._latest_download: dict | None = None  # info about single most recent completed download
         self._token_hash: str = "default"
+        self._auth_lock = asyncio.Lock()
+        self._latest_lock = asyncio.Lock()
+        self._active_zip_streams: dict[str, int] = {}
+        self._pending_cleanup_jobs: set[str] = set()
+        self._zip_grace_until: dict[str, float] = {}
 
     def set_storage(self, storage) -> None:
         """Set the CloudStorage instance for R2 uploads."""
@@ -149,35 +154,36 @@ class DownloadManager:
 
     async def authenticate(self, config: ServerConfig) -> dict:
         """Initialize Apple Music API from cookies or wrapper."""
-        self._config = config
-        try:
-            if config.use_wrapper:
-                self._apple_music_api = await AppleMusicApi.create_from_wrapper(
-                    wrapper_account_url=config.wrapper_account_url,
-                    language=config.language,
-                )
-            else:
-                self._apple_music_api = await AppleMusicApi.create_from_netscape_cookies(
-                    cookies_path=config.cookies_path,
-                    language=config.language,
+        async with self._auth_lock:
+            self._config = config
+            try:
+                if config.use_wrapper:
+                    self._apple_music_api = await AppleMusicApi.create_from_wrapper(
+                        wrapper_account_url=config.wrapper_account_url,
+                        language=config.language,
+                    )
+                else:
+                    self._apple_music_api = await AppleMusicApi.create_from_netscape_cookies(
+                        cookies_path=config.cookies_path,
+                        language=config.language,
+                    )
+
+                self._itunes_api = ItunesApi(
+                    self._apple_music_api.storefront,
+                    self._apple_music_api.language,
                 )
 
-            self._itunes_api = ItunesApi(
-                self._apple_music_api.storefront,
-                self._apple_music_api.language,
-            )
-
-            return {
-                "authenticated": True,
-                "active_subscription": self._apple_music_api.active_subscription,
-                "account_restrictions": self._apple_music_api.account_restrictions,
-                "storefront": self._apple_music_api.storefront,
-            }
-        except Exception as e:
-            logger.error(f"Authentication failed: {e}")
-            self._apple_music_api = None
-            self._itunes_api = None
-            raise
+                return {
+                    "authenticated": True,
+                    "active_subscription": self._apple_music_api.active_subscription,
+                    "account_restrictions": self._apple_music_api.account_restrictions,
+                    "storefront": self._apple_music_api.storefront,
+                }
+            except Exception as e:
+                logger.error(f"Authentication failed: {e}")
+                self._apple_music_api = None
+                self._itunes_api = None
+                raise
 
     async def authenticate_from_token(self, token: str, language: str = "en-US") -> dict:
         """Authenticate using a raw media-user-token (from client-side cookie parsing).
@@ -185,28 +191,36 @@ class DownloadManager:
         Instead of reading cookies from disk, this accepts the token directly
         as extracted by the browser-side AuthStorage module.
         """
-        try:
-            self._apple_music_api = await AppleMusicApi.create(
-                media_user_token=token,
-                language=language,
-            )
+        async with self._auth_lock:
+            if self._apple_music_api is not None and self._current_token == token:
+                return {
+                    "authenticated": True,
+                    "active_subscription": self._apple_music_api.active_subscription,
+                    "account_restrictions": self._apple_music_api.account_restrictions,
+                    "storefront": self._apple_music_api.storefront,
+                }
+            try:
+                self._apple_music_api = await AppleMusicApi.create(
+                    media_user_token=token,
+                    language=language,
+                )
 
-            self._itunes_api = ItunesApi(
-                self._apple_music_api.storefront,
-                self._apple_music_api.language,
-            )
+                self._itunes_api = ItunesApi(
+                    self._apple_music_api.storefront,
+                    self._apple_music_api.language,
+                )
 
-            return {
-                "authenticated": True,
-                "active_subscription": self._apple_music_api.active_subscription,
-                "account_restrictions": self._apple_music_api.account_restrictions,
-                "storefront": self._apple_music_api.storefront,
-            }
-        except Exception as e:
-            logger.error(f"Token authentication failed: {e}")
-            self._apple_music_api = None
-            self._itunes_api = None
-            raise
+                return {
+                    "authenticated": True,
+                    "active_subscription": self._apple_music_api.active_subscription,
+                    "account_restrictions": self._apple_music_api.account_restrictions,
+                    "storefront": self._apple_music_api.storefront,
+                }
+            except Exception as e:
+                logger.error(f"Token authentication failed: {e}")
+                self._apple_music_api = None
+                self._itunes_api = None
+                raise
 
     def _get_output_dir_for_job(self, job_id: str, url: str | None = None) -> str:
         """Get or create the output directory for a job.
@@ -877,8 +891,75 @@ class DownloadManager:
         self._preview_cache[cache_key] = (time.time(), response)
         return response
 
+    def begin_zip_stream(self, job_id: str) -> None:
+        """Mark a ZIP stream active so deferred cleanup/eviction waits until transfer finishes."""
+        self._active_zip_streams[job_id] = self._active_zip_streams.get(job_id, 0) + 1
+
+    def end_zip_stream(self, job_id: str) -> None:
+        """Decrement active ZIP stream count and run deferred cleanup if pending."""
+        remaining = max(0, self._active_zip_streams.get(job_id, 1) - 1)
+        if remaining == 0:
+            self._active_zip_streams.pop(job_id, None)
+            if job_id in self._pending_cleanup_jobs:
+                self._pending_cleanup_jobs.discard(job_id)
+                self._cleanup_job(job_id)
+        else:
+            self._active_zip_streams[job_id] = remaining
+
+    def extend_zip_grace(self, job_id: str, seconds: float = 900.0) -> None:
+        """Extend cleanup grace window when a ZIP download ticket is issued."""
+        deadline = time.time() + seconds
+        if deadline > self._zip_grace_until.get(job_id, 0.0):
+            self._zip_grace_until[job_id] = deadline
+
     def _cleanup_job(self, job_id: str) -> None:
         """Remove temp directory and in-memory caches for a completed job."""
+        if self._active_zip_streams.get(job_id, 0) > 0:
+            self._pending_cleanup_jobs.add(job_id)
+            logger.info("Deferring cleanup for job %s (active ZIP stream)", job_id)
+            return
+
+        remaining_grace = self._zip_grace_until.get(job_id, 0.0) - time.time()
+        if remaining_grace > 0:
+            try:
+                loop = asyncio.get_running_loop()
+                loop.call_later(
+                    remaining_grace,
+                    lambda jid=job_id: self._cleanup_job(jid),
+                )
+                logger.info(
+                    "Extending cleanup for job %s by %.0fs (ZIP grace window)",
+                    job_id,
+                    remaining_grace,
+                )
+                return
+            except RuntimeError:
+                pass
+
+        self._zip_grace_until.pop(job_id, None)
+        self._pending_cleanup_jobs.discard(job_id)
+
+        # Clean up any animated artwork / playlist cover files saved outside or inside temp_dir
+        job = self.jobs.get(job_id)
+        if job:
+            for art_raw in job.animated_artwork_paths or []:
+                try:
+                    if art_raw:
+                        Path(art_raw).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if getattr(job, "playlist_cover_path", None):
+                try:
+                    Path(job.playlist_cover_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        for art_p in Path(tempfile.gettempdir()).glob(f"artwork_{job_id}*"):
+            try:
+                if art_p.is_file():
+                    art_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
         # Remove temp directory from disk (preserve gamdl_cache_* deterministic directories for resumed downloads)
         temp_dir = self._job_temp_dirs.pop(job_id, None)
         if temp_dir:
@@ -907,6 +988,8 @@ class DownloadManager:
         stale_ids = [
             jid for jid, ts in self._job_finish_times.items()
             if now - ts > _STALE_JOB_TTL
+            and self._active_zip_streams.get(jid, 0) == 0
+            and now >= self._zip_grace_until.get(jid, 0.0)
         ]
         for jid in stale_ids:
             self._cleanup_job(jid)
@@ -1164,8 +1247,8 @@ class DownloadManager:
                 "An emergency cleanup pass was executed. Please wait for active downloads to finish and try again."
             )
 
-        # Purge previous latest download file when a new download begins
-        self._clear_previous_latest_file()
+        # Note: Do not purge previous latest file on submit — concurrent jobs would race;
+        # _save_latest_completed_file replaces it atomically under _latest_lock on completion.
 
         job_id = str(uuid.uuid4())[:8]
         job = DownloadJob(
@@ -1443,10 +1526,39 @@ class DownloadManager:
                     len(download_queue), job.total_tracks or len(download_queue), valid_indices,
                 )
 
-            # 3. Populate track info
+            # 3. Populate job & track metadata
             # Cache the download queue for retries
             self._job_download_queues[job_id] = download_queue
             job.total_tracks = len(download_queue)
+
+            from gamdl.downloader.constants import MUSIC_VIDEO_MEDIA_TYPE, SONG_MEDIA_TYPE
+            raw_type = getattr(url_info, "type", None) or getattr(url_info, "library_type", None) or ""
+            if getattr(url_info, "sub_id", None) or raw_type in SONG_MEDIA_TYPE:
+                job.media_type = "song"
+            elif raw_type in PLAYLIST_MEDIA_TYPE:
+                job.media_type = "playlist"
+            elif raw_type in ALBUM_MEDIA_TYPE:
+                job.media_type = "album"
+            elif raw_type in MUSIC_VIDEO_MEDIA_TYPE:
+                job.media_type = "music-video"
+            else:
+                job.media_type = "song" if len(download_queue) == 1 else "album"
+
+            first_item = download_queue[0]
+            first_meta_attrs = (getattr(first_item, "media_metadata", None) or {}).get("attributes", {}) or {}
+            if job.media_type == "playlist":
+                pl_attrs = (getattr(first_item, "playlist_metadata", None) or {}).get("attributes", {}) or {}
+                job.title = pl_attrs.get("name") or first_meta_attrs.get("name", "")
+                job.artist = pl_attrs.get("curatorName") or ""
+                if config.save_cover and not job.playlist_cover_path:
+                    await self._download_playlist_cover(job, pl_attrs, job_id)
+            elif job.media_type == "album":
+                job.title = first_meta_attrs.get("albumName") or first_meta_attrs.get("name", "")
+                job.artist = first_meta_attrs.get("artistName", "")
+            else:
+                job.title = first_meta_attrs.get("name", "")
+                job.artist = first_meta_attrs.get("artistName", "")
+
             job.tracks = []
             for i, item in enumerate(download_queue):
                 attrs = {}
@@ -1541,14 +1653,15 @@ class DownloadManager:
                         job.error_message = "Completed with errors"
                     else:
                         try:
-                            self._save_latest_completed_file(job_id, config, url)
+                            async with self._latest_lock:
+                                await asyncio.to_thread(self._save_latest_completed_file, job_id, config, url)
                         except Exception as e:
                             logger.warning(f"Failed to package latest download file for job {job_id}: {e}")
             await self._broadcast_job(job)
 
-            # Non-cloud mode: schedule cleanup after 15 minutes
-            if not config.cloud_mode:
-                asyncio.get_event_loop().call_later(
+            # Schedule cleanup after 15 minutes unless external R2 storage already cleaned local files
+            if not (config.cloud_mode and self._storage):
+                asyncio.get_running_loop().call_later(
                     900,  # 15 minutes
                     lambda jid=job_id: self._cleanup_job(jid),
                 )
@@ -1680,6 +1793,36 @@ class DownloadManager:
                 f"Fallback '{config.codec_fallback}' also failed: {fallback_err}"
             )
             return None
+
+    async def _download_playlist_cover(
+        self, job: DownloadJob, pl_attrs: dict, job_id: str
+    ) -> None:
+        """Fetch playlist cover image to temp dir so server-side ZIPs include it."""
+        artwork = pl_attrs.get("artwork") or {}
+        raw_url = artwork.get("url") if isinstance(artwork, dict) else None
+        if not raw_url:
+            return
+        cover_url = raw_url.replace("{w}", "1200").replace("{h}", "1200")
+        try:
+            import httpx as _httpx
+
+            async with _httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+                resp = await client.get(cover_url)
+                if resp.status_code != 200 or not resp.content:
+                    return
+            ext = ".jpg"
+            lower_url = cover_url.lower()
+            if ".png" in lower_url:
+                ext = ".png"
+            elif ".webp" in lower_url:
+                ext = ".webp"
+            out_dir = Path(self._get_output_dir_for_job(job_id, url=job.url))
+            cover_file = out_dir / f"Cover{ext}"
+            cover_file.write_bytes(resp.content)
+            job.playlist_cover_path = str(cover_file)
+            logger.info("Playlist cover saved: %s (%d bytes)", cover_file, len(resp.content))
+        except Exception as e:
+            logger.debug("Failed to download playlist cover for job %s: %s", job_id, e)
 
     async def _download_animated_artwork(
         self, job: DownloadJob, url_info, config: ServerConfig
