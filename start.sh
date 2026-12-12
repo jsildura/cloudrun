@@ -35,17 +35,23 @@ fi
 # Alibaba China DNS 223.5.5.5 and ignores /etc/resolv.conf) uses the container's real DNS.
 if [ -f "/app/Wrapper/rootfs/system/bin/main" ]; then
     python3 - <<'PYEOF' || true
+import ipaddress
 import socket
 
-ns = "1.1.1.1"
+upstreams = []
 try:
     for line in open("/etc/resolv.conf"):
         parts = line.strip().split()
-        if len(parts) >= 2 and parts[0] == "nameserver" and parts[1] != "127.0.0.1":
-            ns = parts[1]
-            break
+        if len(parts) >= 2 and parts[0] == "nameserver":
+            try:
+                ip = ipaddress.ip_address(parts[1])
+                if not ip.is_loopback and ip.version == 4:
+                    upstreams.append(str(ip))
+            except ValueError:
+                pass
 except Exception:
     pass
+ns = upstreams[0] if upstreams else "1.1.1.1"
 
 main_path = "/app/Wrapper/rootfs/system/bin/main"
 target_dns = b"1.1.1.1\x00\x00"
@@ -66,34 +72,56 @@ if idx != -1:
     print(f"  ✓ Wrapper DNS patched: 223.5.5.5 -> {label} (upstream: {ns})")
 PYEOF
 
-    # Launch the persistent 127.0.0.1:53 -> /etc/resolv.conf UDP DNS forwarder in the background
+    # Launch the persistent 127.0.0.1:53 -> IPv4 upstream UDP DNS forwarder in the background
     python3 - <<'PYEOF' >/dev/null 2>&1 &
-import socket, threading
+import ipaddress, socket, threading
 
-ns = "1.1.1.1"
+upstreams = []
+v6_upstreams = []
 try:
     for line in open("/etc/resolv.conf"):
         parts = line.strip().split()
-        if len(parts) >= 2 and parts[0] == "nameserver" and parts[1] != "127.0.0.1":
-            ns = parts[1]
-            break
+        if len(parts) >= 2 and parts[0] == "nameserver":
+            try:
+                ip = ipaddress.ip_address(parts[1])
+                if ip.is_loopback:
+                    continue
+                if ip.version == 4:
+                    upstreams.append(str(ip))
+                elif ip.version == 6:
+                    v6_upstreams.append(str(ip))
+            except ValueError:
+                pass
 except Exception:
     pass
+for fallback in ("1.1.1.1", "8.8.8.8"):
+    if fallback not in upstreams:
+        upstreams.append(fallback)
+all_upstreams = upstreams + v6_upstreams
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 sock.bind(("127.0.0.1", 53))
 
 def handle(data, addr):
-    try:
-        up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        up.settimeout(4.0)
-        up.sendto(data, (ns, 53))
-        resp, _ = up.recvfrom(4096)
-        sock.sendto(resp, addr)
-        up.close()
-    except Exception:
-        pass
+    for target in all_upstreams:
+        up = None
+        try:
+            family = socket.AF_INET6 if ":" in target else socket.AF_INET
+            up = socket.socket(family, socket.SOCK_DGRAM)
+            up.settimeout(3.0)
+            up.sendto(data, (target, 53))
+            resp, _ = up.recvfrom(4096)
+            sock.sendto(resp, addr)
+            return
+        except Exception:
+            pass
+        finally:
+            if up is not None:
+                try:
+                    up.close()
+                except Exception:
+                    pass
 
 while True:
     data, addr = sock.recvfrom(4096)
