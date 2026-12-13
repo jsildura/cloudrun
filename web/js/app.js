@@ -3654,12 +3654,12 @@
         });
 
         // ── Dismiss Splash Screen ──
-        // Ensures the splash plays for at least 5 seconds (covering the full
-        // animation cycle) and then fades out once init() has finished.
+        // Brief minimum display so the lightweight logo draw & bar complete
+        // smoothly, then fade out immediately once init() has finished.
         const splash = document.getElementById('splash-screen');
         if (splash) {
             const prefersReducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-            const SPLASH_MIN_DURATION = prefersReducedMotion ? 500 : 5000;
+            const SPLASH_MIN_DURATION = prefersReducedMotion ? 250 : 1200;
             const splashStart = window.__splashStart || Date.now();
             const elapsed = Date.now() - splashStart;
             const remaining = Math.max(0, SPLASH_MIN_DURATION - elapsed);
@@ -3672,7 +3672,7 @@
                 // Fallback removal if transitionend doesn't fire
                 setTimeout(() => {
                     if (splash.parentNode) splash.remove();
-                }, 800);
+                }, 500);
             }, remaining);
         }
     }
