@@ -564,9 +564,59 @@
                             <option value="1440p">1440p</option>
                             <option value="1080p" selected>1080p</option>
                             <option value="720p">720p</option>
+                            <option value="540p">540p</option>
                             <option value="480p">480p</option>
                             <option value="360p">360p</option>
                         </select>
+                    </div>
+                    <div class="field">
+                        <label for="cfg-mv-remux-format">Container Format</label>
+                        <select class="select-input" id="cfg-mv-remux-format">
+                            <option value="m4v" selected>Original (M4V / Auto)</option>
+                            <option value="mp4">MP4 (Universal)</option>
+                        </select>
+                        <span class="help-text">Choose <strong>MP4 (Universal)</strong> to convert downloads from .m4v to .mp4 with custom quality controls.</span>
+                    </div>
+                    <div class="field">
+                        <label for="cfg-mv-codec-priority">Video Codec Priority</label>
+                        <select class="select-input" id="cfg-mv-codec-priority">
+                            <option value="h264,h265" selected>H.264 First (Best Compatibility)</option>
+                            <option value="h265,h264">H.265 / HEVC First (Smaller / 4K)</option>
+                            <option value="h264">H.264 Only</option>
+                            <option value="h265">H.265 / HEVC Only</option>
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label for="cfg-mv-audio-preference">Source Audio Stream</label>
+                        <select class="select-input" id="cfg-mv-audio-preference">
+                            <option value="stereo" selected>Stereo (AAC 256 kbps)</option>
+                            <option value="surround">Dolby Atmos / Surround (fallback to Stereo)</option>
+                        </select>
+                    </div>
+                    <div class="mv-mp4-quality-group" id="mv-mp4-quality-group" style="display: none;">
+                        <div class="field">
+                            <label for="cfg-mv-video-quality">MP4 Video Quality</label>
+                            <select class="select-input" id="cfg-mv-video-quality">
+                                <option value="source" selected>Original (Stream Copy — Instant, Lossless)</option>
+                                <option value="h264-high">H.264 High (CRF 18)</option>
+                                <option value="h264-balanced">H.264 Balanced (CRF 23)</option>
+                                <option value="h264-compact">H.264 Compact (CRF 28)</option>
+                                <option value="h265-high">H.265 / HEVC High (CRF 22)</option>
+                                <option value="h265-balanced">H.265 / HEVC Balanced (CRF 26)</option>
+                                <option value="h265-compact">H.265 / HEVC Compact (CRF 30)</option>
+                            </select>
+                        </div>
+                        <div class="field">
+                            <label for="cfg-mv-audio-quality">MP4 Audio Quality</label>
+                            <select class="select-input" id="cfg-mv-audio-quality">
+                                <option value="source" selected>Original (Stream Copy — Lossless)</option>
+                                <option value="aac-320">AAC 320 kbps (High)</option>
+                                <option value="aac-256">AAC 256 kbps (Standard)</option>
+                                <option value="aac-192">AAC 192 kbps (Balanced)</option>
+                                <option value="aac-128">AAC 128 kbps (Compact)</option>
+                            </select>
+                        </div>
+                        <span class="help-text"><strong>Original (Stream Copy)</strong> remuxes instantly with zero quality loss. H.264 presets encode quickly and play everywhere; H.265 creates smaller files but takes longer on CPU.</span>
                     </div>
                     <div class="field-row">
                         <label class="checkbox-label" title="Skip music videos when downloading albums or playlists">

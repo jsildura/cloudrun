@@ -191,6 +191,11 @@
         synced_lyrics_only: false,
         save_synced_lyrics: true,
         music_video_resolution: '720p',
+        music_video_remux_format: 'm4v',
+        music_video_codec_priority: ['h264', 'h265'],
+        music_video_audio_preference: 'stereo',
+        music_video_video_quality: 'source',
+        music_video_audio_quality: 'source',
         exclude_videos: false,
         cover_format: 'png',
         cover_size: 1200,
@@ -577,6 +582,10 @@
             'cfg-synced-lyrics-only': 'synced_lyrics_only',
             'cfg-save-synced-lyrics': 'save_synced_lyrics',
             'cfg-mv-resolution': 'music_video_resolution',
+            'cfg-mv-remux-format': 'music_video_remux_format',
+            'cfg-mv-audio-preference': 'music_video_audio_preference',
+            'cfg-mv-video-quality': 'music_video_video_quality',
+            'cfg-mv-audio-quality': 'music_video_audio_quality',
             'cfg-exclude-videos': 'exclude_videos',
             'cfg-output-path': 'output_path',
             'cfg-cover-format': 'cover_format',
@@ -612,6 +621,21 @@
                 el.value = cfg[key];
             }
         }
+
+        const codecPriorityEl = $('#cfg-mv-codec-priority');
+        if (codecPriorityEl && Array.isArray(cfg.music_video_codec_priority)) {
+            const joined = cfg.music_video_codec_priority.join(',');
+            const hasOption = Array.from(codecPriorityEl.options).some(o => o.value === joined);
+            codecPriorityEl.value = hasOption ? joined : 'h264,h265';
+        }
+        updateMvMp4QualityVisibility();
+    }
+
+    function updateMvMp4QualityVisibility() {
+        const formatEl = $('#cfg-mv-remux-format');
+        const groupEl = $('#mv-mp4-quality-group');
+        if (!formatEl || !groupEl) return;
+        groupEl.style.display = formatEl.value === 'mp4' ? 'block' : 'none';
     }
 
     function getConfigFields() {
@@ -623,6 +647,13 @@
             synced_lyrics_only: $('#cfg-synced-lyrics-only').checked,
             save_synced_lyrics: $('#cfg-save-synced-lyrics').checked,
             music_video_resolution: $('#cfg-mv-resolution').value,
+            music_video_remux_format: $('#cfg-mv-remux-format')?.value || 'm4v',
+            music_video_codec_priority: ($('#cfg-mv-codec-priority')?.value || 'h264,h265')
+                .split(',')
+                .filter(Boolean),
+            music_video_audio_preference: $('#cfg-mv-audio-preference')?.value || 'stereo',
+            music_video_video_quality: $('#cfg-mv-video-quality')?.value || 'source',
+            music_video_audio_quality: $('#cfg-mv-audio-quality')?.value || 'source',
             exclude_videos: $('#cfg-exclude-videos').checked,
             cover_format: $('#cfg-cover-format').value,
             cover_size: parseInt($('#cfg-cover-size').value) || 1200,
@@ -2684,6 +2715,11 @@
             saveLocalSettings(DEFAULT_SETTINGS);
             toast('Settings restored to defaults', 'info');
         });
+    }
+
+    const mvRemuxFormatSelect = $('#cfg-mv-remux-format');
+    if (mvRemuxFormatSelect) {
+        mvRemuxFormatSelect.addEventListener('change', updateMvMp4QualityVisibility);
     }
 
     // Cookie file upload — click dropzone to browse

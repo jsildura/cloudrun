@@ -436,6 +436,9 @@ class DownloadManager:
             remux_format=RemuxFormatMusicVideo(config.music_video_remux_format),
             resolution=MusicVideoResolution(config.music_video_resolution),
             playlist_mode=config.playlist_mode,
+            video_quality=config.music_video_video_quality,
+            audio_quality=config.music_video_audio_quality,
+            audio_preference=config.music_video_audio_preference,
         )
         uploaded_video_downloader = AppleMusicUploadedVideoDownloader(
             base_downloader=base_downloader,

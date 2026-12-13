@@ -83,6 +83,9 @@ class ServerConfig:
     )
     music_video_remux_format: str = "m4v"
     music_video_resolution: str = "1080p"
+    music_video_audio_preference: str = "stereo"
+    music_video_video_quality: str = "source"
+    music_video_audio_quality: str = "source"
 
     # Video filtering
     exclude_videos: bool = False  # skip music videos in album/playlist downloads

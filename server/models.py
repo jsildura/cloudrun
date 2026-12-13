@@ -167,6 +167,9 @@ class ConfigUpdate(BaseModel):
     music_video_codec_priority: list[str] | None = None
     music_video_remux_format: str | None = None
     music_video_resolution: str | None = None
+    music_video_audio_preference: str | None = None
+    music_video_video_quality: str | None = None
+    music_video_audio_quality: str | None = None
     uploaded_video_quality: str | None = None
     exclude_videos: bool | None = None
 

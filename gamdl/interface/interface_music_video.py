@@ -125,6 +125,7 @@ class AppleMusicMusicVideoInterface(AppleMusicInterface):
         itunes_page_metadata: dict,
         codec_priority: list[MusicVideoCodec],
         resolution: MusicVideoResolution,
+        audio_preference: str = "stereo",
     ) -> StreamInfoAv:
         alt_video_id = self.get_alt_id(metadata)
         if alt_video_id == metadata["id"]:
@@ -151,6 +152,7 @@ class AppleMusicMusicVideoInterface(AppleMusicInterface):
         stream_info_audio = await self.get_stream_info_audio(
             playlist_master_m3u8_obj.data,
             codec_priority,
+            audio_preference=audio_preference,
         )
         if not stream_info_video or not stream_info_audio:
             return None
@@ -210,19 +212,61 @@ class AppleMusicMusicVideoInterface(AppleMusicInterface):
         playlist_results.sort(key=sort_key)
         return playlist_results[0][1]
 
+    def _get_audio_media_entries(self, playlist_master_data: dict) -> list[dict]:
+        """Return audio media entries with a stream URI."""
+        media = playlist_master_data.get("media", [])
+        audio_entries = [
+            m
+            for m in media
+            if m.get("uri") and m.get("type", "AUDIO").upper() == "AUDIO"
+        ]
+        if audio_entries:
+            return audio_entries
+        return [m for m in media if m.get("uri")]
+
     def get_best_stereo_audio_playlist(
         self,
         playlist_master_data: dict,
     ) -> dict | None:
+        audio_entries = self._get_audio_media_entries(playlist_master_data)
+        audio_playlist = next(
+            (m for m in audio_entries if m.get("group_id") == "audio-stereo-256"),
+            None,
+        )
+        if audio_playlist:
+            return audio_playlist
         audio_playlist = next(
             (
-                media
-                for media in playlist_master_data["media"]
-                if media["group_id"] == "audio-stereo-256"
+                m
+                for m in audio_entries
+                if (m.get("group_id") or "").startswith("audio-stereo")
             ),
             None,
         )
-        return audio_playlist
+        if audio_playlist:
+            return audio_playlist
+        return audio_entries[0] if audio_entries else None
+
+    def get_audio_playlist_by_preference(
+        self,
+        playlist_master_data: dict,
+        audio_preference: str = "stereo",
+    ) -> dict | None:
+        """Select audio playlist by preference ('surround' or 'stereo')."""
+        if audio_preference == "surround":
+            audio_entries = self._get_audio_media_entries(playlist_master_data)
+            for prefix in ("audio-atmos", "audio-ec3", "audio-ac3"):
+                match = next(
+                    (
+                        m
+                        for m in audio_entries
+                        if (m.get("group_id") or "").startswith(prefix)
+                    ),
+                    None,
+                )
+                if match:
+                    return match
+        return self.get_best_stereo_audio_playlist(playlist_master_data)
 
     async def get_video_playlist_from_user(
         self,
@@ -335,11 +379,15 @@ class AppleMusicMusicVideoInterface(AppleMusicInterface):
         self,
         playlist_master_data: dict,
         codec_priority: list[MusicVideoCodec],
+        audio_preference: str = "stereo",
     ) -> StreamInfo | None:
         stream_info = StreamInfo()
 
         if MusicVideoCodec.ASK not in codec_priority:
-            playlist = self.get_best_stereo_audio_playlist(playlist_master_data)
+            playlist = self.get_audio_playlist_by_preference(
+                playlist_master_data,
+                audio_preference=audio_preference,
+            )
         else:
             playlist = await self.get_audio_playlist_from_user(playlist_master_data)
 

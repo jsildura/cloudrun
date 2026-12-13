@@ -24,6 +24,11 @@ from pathlib import Path
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 
+from gamdl.downloader.downloader_music_video import (
+    MV_AUDIO_QUALITY_PRESETS,
+    MV_VIDEO_QUALITY_PRESETS,
+)
+
 from .config import ServerConfig, load_config, save_config
 from .download_manager import DownloadManager
 from .models import (
@@ -225,6 +230,8 @@ ALLOWED_USER_FIELDS = {
     "compressed_album_template", "compressed_single_template",
     "compressed_playlist_template",
     "music_video_codec_priority", "music_video_remux_format",
+    "music_video_audio_preference", "music_video_video_quality",
+    "music_video_audio_quality",
     "uploaded_video_quality",
 }
 
@@ -248,6 +255,41 @@ def _merge_user_config(base: ServerConfig, overrides: ConfigUpdate | None) -> Se
     from dataclasses import replace
     update_data = overrides.model_dump(exclude_none=True)
     safe_updates = {k: v for k, v in update_data.items() if k in ALLOWED_USER_FIELDS}
+
+    if (
+        "music_video_remux_format" in safe_updates
+        and safe_updates["music_video_remux_format"] not in ("m4v", "mp4")
+    ):
+        safe_updates.pop("music_video_remux_format")
+
+    if (
+        "music_video_audio_preference" in safe_updates
+        and safe_updates["music_video_audio_preference"] not in ("stereo", "surround")
+    ):
+        safe_updates.pop("music_video_audio_preference")
+
+    if (
+        "music_video_video_quality" in safe_updates
+        and safe_updates["music_video_video_quality"] not in MV_VIDEO_QUALITY_PRESETS
+    ):
+        safe_updates.pop("music_video_video_quality")
+
+    if (
+        "music_video_audio_quality" in safe_updates
+        and safe_updates["music_video_audio_quality"] not in MV_AUDIO_QUALITY_PRESETS
+    ):
+        safe_updates.pop("music_video_audio_quality")
+
+    if "music_video_codec_priority" in safe_updates:
+        raw_codecs = safe_updates["music_video_codec_priority"]
+        if not isinstance(raw_codecs, list):
+            safe_updates.pop("music_video_codec_priority")
+        else:
+            filtered = [c for c in dict.fromkeys(raw_codecs) if c in ("h264", "h265")]
+            if filtered:
+                safe_updates["music_video_codec_priority"] = filtered
+            else:
+                safe_updates.pop("music_video_codec_priority")
 
     if safe_updates:
         base = replace(base, **safe_updates)
