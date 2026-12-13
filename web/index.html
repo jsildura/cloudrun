@@ -43,7 +43,24 @@
             <div class="splash-loading-bar-fill"></div>
         </div>
     </div>
-    <script>window.__splashStart = Date.now();</script>
+    <script>
+        (function () {
+            var params = new URLSearchParams(window.location.search);
+            var embedded = false;
+            try { embedded = window.self !== window.top; } catch (e) { embedded = true; }
+            if (embedded || params.get('embed') === '1') {
+                var root = document.documentElement;
+                root.classList.add('embed-mode');
+                if (params.get('bg') === 'transparent') root.classList.add('embed-transparent');
+                if (params.get('hideTitle') === '1') root.classList.add('embed-hide-title');
+                if (params.get('hideHeader') === '1') root.classList.add('embed-hide-header');
+                if (params.get('compact') === '1') root.classList.add('embed-compact');
+                var sp = document.getElementById('splash-screen');
+                if (sp) sp.remove();
+            }
+            window.__splashStart = Date.now();
+        })();
+    </script>
 
     <div id="toast-container"></div>
     <main class="app">
@@ -803,13 +820,17 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js" crossorigin="anonymous"
         referrerpolicy="no-referrer"></script>
     <script src="https://cdn.jsdelivr.net/npm/hls.js@latest/dist/hls.min.js"></script>
+    <script src="/js/embed-bridge.js"></script>
     <script src="/js/app.js"></script>
 
     <script src='https://cdn.jsdelivr.net/npm/disable-devtool@latest'></script>
     <script>
         DisableDevtool({
             disableMenu: false,
-            ignore: () => ['localhost', '127.0.0.1'].some(h => location.hostname === h)
+            ignore: () => {
+                if (['localhost', '127.0.0.1'].some(h => location.hostname === h)) return true;
+                try { return window.self !== window.top; } catch (e) { return true; }
+            }
         });
     </script>
     <style>

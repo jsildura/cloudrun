@@ -116,6 +116,48 @@ a:focus-visible {
     position: relative;
 }
 
+/* ── Embedded Iframe Mode ──────────────────────────────────────────────────── */
+html.embed-mode,
+html.embed-mode body {
+    min-height: 0;
+    height: auto;
+}
+
+html.embed-mode .app {
+    padding: 16px 14px 48px;
+}
+
+html.embed-transparent,
+html.embed-transparent body {
+    background: transparent !important;
+}
+
+html.embed-hide-title .app-title,
+html.embed-hide-title .app-subtitle {
+    display: none !important;
+}
+
+html.embed-hide-header .header-icons {
+    display: none !important;
+}
+
+html.embed-compact .app {
+    padding: 10px 10px 36px;
+}
+
+html.embed-compact .header-icons {
+    margin-bottom: 16px;
+}
+
+html.embed-mode .kofi-button-wrapper {
+    display: none !important;
+}
+
+html.embed-mode .modal {
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
+}
+
 
 /* ── Header Icons ──────────────────────────────────────────────────────────── */
 .header-icons {
@@ -671,7 +713,7 @@ a:focus-visible {
     background: rgba(250, 45, 72, 0.12);
     border: 1px solid rgba(250, 45, 72, 0.35);
     border-radius: var(--radius-sm);
-    color: var(--accent, #fa2d48);
+    color: #fff;
     font-family: var(--font);
     font-size: 0.75rem;
     font-weight: 600;
@@ -1185,22 +1227,17 @@ a:focus-visible {
     -webkit-tap-highlight-color: transparent;
 }
 
-.btn-auth:hover {
-    background: var(--bg-hover);
-}
 
 .btn-auth:active {
     transform: scale(0.97);
 }
 
 .btn-auth-disconnect:hover {
-    border-color: #ff7b72;
-    color: #ff7b72;
+    background: var(--bg-hover);
 }
 
 .btn-auth-reconnect:hover {
-    border-color: var(--success);
-    color: var(--success);
+    background: var(--bg-hover)
 }
 
 
@@ -1252,15 +1289,15 @@ a:focus-visible {
     letter-spacing: 0.5px;
     padding: 2px 8px;
     border-radius: 10px;
-    background: rgba(255, 45, 85, 0.12);
-    color: var(--accent);
-    border: 1px solid rgba(255, 45, 85, 0.25);
+    background: rgba(30, 30, 30, 0.40);
+    color: #7d7d7d;
+    border: 1px solid rgba(30, 30, 30, 0.20);
 }
 
 .reserve-badge.unlocked {
-    background: rgba(48, 209, 88, 0.12);
-    color: var(--success);
-    border-color: rgba(48, 209, 88, 0.25);
+    background: rgba(30, 30, 30, 0.40);
+    color: #7d7d7d;
+    border: 1px solid rgba(30, 30, 30, 0.20);
 }
 
 .reserve-description {
@@ -1300,8 +1337,7 @@ a:focus-visible {
 }
 
 .btn-reserve-unlock:hover {
-    opacity: 0.92;
-    box-shadow: 0 0 10px var(--accent-glow);
+    box-shadow: var(--shadow-glow)
 }
 
 .reserve-unlocked-actions-bar {
@@ -1372,8 +1408,8 @@ a:focus-visible {
 }
 
 .reserve-account-select.is-active-account {
-    border-color: rgba(48, 209, 88, 0.45);
-    box-shadow: 0 0 0 1px rgba(48, 209, 88, 0.15);
+    border: 1px solid var(--border);
+    background: var(--bg-secondary);
 }
 
 .reserve-actions-row {
@@ -1392,14 +1428,15 @@ a:focus-visible {
 }
 
 .btn-reserve-connect.is-active-account {
-    background: rgba(48, 209, 88, 0.14);
-    border: 1px solid rgba(48, 209, 88, 0.35);
+    background: var(--accent-gradient);
+    border: none;
     color: var(--success);
+    color: #fff;
+    font-family: var(--font);
 }
 
 .btn-reserve-connect.is-active-account:hover:not(:disabled) {
-    background: rgba(48, 209, 88, 0.22);
-    box-shadow: 0 0 10px rgba(48, 209, 88, 0.2);
+    box-shadow: var(--shadow-glow);
 }
 
 .btn-reserve-connect:hover:not(:disabled) {
@@ -1422,8 +1459,8 @@ a:focus-visible {
 }
 
 .btn-reserve-delete:hover:not(:disabled) {
-    border-color: #ff7b72;
-    color: #ff7b72;
+    background: transparent;
+    border: 1px solid var(--border);
 }
 
 

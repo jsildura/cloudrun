@@ -182,6 +182,7 @@
 
     // ── LocalStorage settings ────────────────────────────────────────────
     const SETTINGS_KEY = 'gamdl_user_settings';
+    let _memorySettings = null;
 
     // Default user preferences (matches the user's requested defaults)
     const DEFAULT_SETTINGS = {
@@ -245,13 +246,17 @@
         } catch (e) {
             console.warn('[Settings] Failed to load from localStorage:', e);
         }
+        if (_memorySettings) {
+            return { ...DEFAULT_SETTINGS, ..._memorySettings, ...FOLDER_OVERRIDES };
+        }
         return { ...DEFAULT_SETTINGS, ...FOLDER_OVERRIDES };
     }
 
     /**
-     * Save settings to localStorage.
+     * Save settings to localStorage (with in-memory fallback for restricted iframes).
      */
     function saveLocalSettings(cfg) {
+        _memorySettings = { ...cfg };
         try {
             localStorage.setItem(SETTINGS_KEY, JSON.stringify(cfg));
         } catch (e) {
@@ -1069,6 +1074,13 @@
             const filename = job.cloud_filename || 'download.zip';
 
             triggerDownloadUrl(downloadUrl, filename);
+            if (window.AmdlxdEmbed) {
+                window.AmdlxdEmbed.emit('amdlxd:downloadReady', {
+                    jobId: job.job_id,
+                    filename,
+                    downloadUrl,
+                });
+            }
 
             if (isFocusedPreview) {
                 setStatus(
@@ -1113,6 +1125,13 @@
                 const filename = info.filename || 'download.zip';
 
                 triggerDownloadUrl(downloadUrl, filename);
+                if (window.AmdlxdEmbed) {
+                    window.AmdlxdEmbed.emit('amdlxd:downloadReady', {
+                        jobId: job.job_id,
+                        filename,
+                        downloadUrl,
+                    });
+                }
 
                 if (isFocusedPreview) {
                     setStatus(
@@ -1953,6 +1972,15 @@
 
         // Input bar is disabled while preview is active
         setUrlInputEnabled(false);
+
+        if (window.AmdlxdEmbed) {
+            window.AmdlxdEmbed.emit('amdlxd:preview', {
+                mediaType: data.media_type,
+                title: data.title,
+                artist: data.artist,
+                trackCount: Array.isArray(data.tracks) ? data.tracks.length : 0,
+            });
+        }
     }
 
     // ── Track Selection Logic ─────────────────────────────────────────────
@@ -2465,7 +2493,8 @@
             try {
                 text = (await navigator.clipboard.readText()).trim();
             } catch (err) {
-                toast('Unable to read clipboard', 'error');
+                toast('Clipboard blocked — press Ctrl+V to paste', 'error');
+                urlInput.focus();
                 return;
             }
             const match = text.match(/https?:\/\/music\.apple\.com\/[^\s]+/i);
@@ -3459,6 +3488,27 @@
         }
 
         // Prepare native download link when entire job is done
+        if (window.AmdlxdEmbed) {
+            const tracks = Array.isArray(data.tracks) ? data.tracks : [];
+            let progress = data.stage === 'done' ? 100 : 0;
+            if (data.stage === 'downloading' && tracks.length > 0) {
+                let units = 0;
+                for (const t of tracks) {
+                    if (t.stage === 'done') units += 1;
+                    else if (STAGE_PROGRESS[t.stage] != null) units += STAGE_PROGRESS[t.stage] / 100;
+                    else if (isActiveTrackStage(t.stage)) units += 0.5;
+                }
+                progress = Math.round((units / tracks.length) * 100);
+            }
+            window.AmdlxdEmbed.emit('amdlxd:jobUpdate', {
+                jobId: data.job_id,
+                stage: data.stage,
+                progress,
+                title: data.title,
+                artist: data.artist,
+                errorMessage: data.error_message || null,
+            });
+        }
         if (data.stage === 'done' && !_savedJobs.has(data.job_id)) {
             _savedJobs.add(data.job_id);
             prepareSaveLink(data);
@@ -3466,6 +3516,11 @@
             fetchSystemStats(true);
         } else if (data.stage === 'error') {
             toast(`Error: ${data.error_message || 'Unknown error'}`, 'error');
+            if (window.AmdlxdEmbed) {
+                window.AmdlxdEmbed.emit('amdlxd:error', {
+                    message: data.error_message || 'Unknown error',
+                });
+            }
             scheduleIdleEventStreamDisconnect();
         } else if (data.stage === 'cancelled') {
             scheduleIdleEventStreamDisconnect();
@@ -3637,6 +3692,68 @@
 
         // Focus input
         urlInput.focus();
+
+        // ── Embed Mode & Host Bridge ──
+        const headerLogo = $('.header-logo');
+        if (headerLogo && window.AmdlxdEmbed?.isEmbedded) {
+            headerLogo.setAttribute('target', '_blank');
+            headerLogo.setAttribute('rel', 'noopener');
+        }
+
+        const queryParams = new URLSearchParams(window.location.search);
+        const initialUrl = queryParams.get('url');
+        if (initialUrl && initialUrl.trim()) {
+            urlInput.value = initialUrl.trim();
+            if (queryParams.get('autoPreview') === '1' && AuthStorage.hasToken()) {
+                urlForm.dispatchEvent(new Event('submit', { cancelable: true }));
+            }
+        }
+
+        if (window.AmdlxdEmbed && window.AmdlxdEmbed.isEmbedded) {
+            window.AmdlxdEmbed.registerHandlers({
+                setUrl: async (payload) => {
+                    if (typeof payload.url !== 'string') return;
+                    urlInput.value = payload.url.trim();
+                    if (payload.autoPreview) {
+                        urlForm.dispatchEvent(new Event('submit', { cancelable: true }));
+                    }
+                },
+                startDownload: async (payload) => {
+                    if (payload?.url && typeof payload.url === 'string') {
+                        urlInput.value = payload.url.trim();
+                    }
+                    if (previewSection.classList.contains('visible') && !previewDownloadBtn.disabled) {
+                        previewDownloadBtn.click();
+                    } else if (urlInput.value.trim()) {
+                        urlForm.dispatchEvent(new Event('submit', { cancelable: true }));
+                    }
+                },
+                setConfig: (payload) => {
+                    const merged = { ...loadLocalSettings(), ...payload };
+                    saveLocalSettings(merged);
+                    setConfigFields(merged);
+                },
+                setToken: async (payload) => {
+                    if (!payload?.token || typeof payload.token !== 'string') return;
+                    AuthStorage.save(payload.token, { source: 'embed' });
+                    await checkAuth();
+                },
+                getState: () => ({
+                    authenticated: AuthStorage.hasToken(),
+                    storefront: AuthStorage.getAuthInfo()?.storefront || null,
+                    storageBlocked: AuthStorage.isStorageBlocked(),
+                    focusedJobId: _focusedJobId,
+                }),
+            });
+
+            window.AmdlxdEmbed.startResizeObserver(document.querySelector('.app'));
+            const authInfo = AuthStorage.getAuthInfo();
+            window.AmdlxdEmbed.emit('amdlxd:ready', {
+                authenticated: AuthStorage.hasToken(),
+                storefront: authInfo?.storefront || null,
+                storageBlocked: AuthStorage.isStorageBlocked(),
+            });
+        }
 
         // ── Keyboard Shortcuts ──
         document.addEventListener('keydown', (e) => {

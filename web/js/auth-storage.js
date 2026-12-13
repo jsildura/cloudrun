@@ -17,6 +17,34 @@ class AuthStorage {
     /** localStorage key for persisted auth data. */
     static KEY = 'gamdl_auth';
 
+    /** In-memory fallback when third-party localStorage is blocked inside iframes. */
+    static _memoryData = null;
+    static _storageBlocked = false;
+
+    static isStorageBlocked() {
+        return this._storageBlocked;
+    }
+
+    static _readRaw() {
+        try {
+            const raw = localStorage.getItem(this.KEY);
+            if (raw !== null) return raw;
+        } catch (err) {
+            this._storageBlocked = true;
+        }
+        return this._memoryData ? JSON.stringify(this._memoryData) : null;
+    }
+
+    static _writeData(data) {
+        this._memoryData = data;
+        try {
+            localStorage.setItem(this.KEY, JSON.stringify(data));
+        } catch (err) {
+            this._storageBlocked = true;
+            console.warn('AuthStorage: localStorage unavailable, using session memory fallback');
+        }
+    }
+
     /**
      * The exact cookie domain that the Python library (gamdl) uses
      * when looking for the media-user-token. This must match
@@ -216,7 +244,7 @@ class AuthStorage {
             savedAt: new Date().toISOString(),
         };
 
-        localStorage.setItem(this.KEY, JSON.stringify(data));
+        this._writeData(data);
     }
 
     /**
@@ -233,7 +261,7 @@ class AuthStorage {
                 ...meta,
                 accountId: meta.accountId || info.accountId || this.computeAccountId(info.token),
             };
-            localStorage.setItem(this.KEY, JSON.stringify(updated));
+            this._writeData(updated);
         } catch (err) {
             console.warn('AuthStorage: Failed to update metadata:', err);
         }
@@ -257,7 +285,7 @@ class AuthStorage {
      */
     static getToken() {
         try {
-            const raw = localStorage.getItem(this.KEY);
+            const raw = this._readRaw();
             if (!raw) {
                 return null;
             }
@@ -285,7 +313,12 @@ class AuthStorage {
      * Clear stored authentication data (sign out).
      */
     static clear() {
-        localStorage.removeItem(this.KEY);
+        this._memoryData = null;
+        try {
+            localStorage.removeItem(this.KEY);
+        } catch (err) {
+            this._storageBlocked = true;
+        }
     }
 
     /**
@@ -295,7 +328,7 @@ class AuthStorage {
      */
     static getAuthInfo() {
         try {
-            const raw = localStorage.getItem(this.KEY);
+            const raw = this._readRaw();
             if (!raw) {
                 return null;
             }
