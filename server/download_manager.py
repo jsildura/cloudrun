@@ -60,6 +60,7 @@ from gamdl.interface.constants import SONG_CODEC_REGEX_MAP
 from gamdl.utils import GamdlError
 
 from .audio_verifier import IntegrityVerificationError, verify_media_file
+from .streaming_zip import inspect_job_archive
 
 _MAX_PREVIEW_KEY_CHECK_TRACKS = 60
 _PREVIEW_M3U8_TIMEOUT_S = 5.0
@@ -539,17 +540,66 @@ class DownloadManager:
             if cover_path.exists():
                 track.cover_file_path = str(cover_path)
 
-        if config.cloud_mode and self._storage and self._current_token and out_p and out_p.exists():
-            object_key = self._storage.object_key(
-                user_token=self._current_token,
-                job_id=job_id,
-                filename=out_p.name,
-            )
-            self._storage.upload_file(out_p, object_key)
-            track.download_url = self._storage.get_signed_url(object_key)
-            out_p.unlink(missing_ok=True)
-
         track.stage = DownloadStage.DONE
+
+    def _upload_job_archive_to_cloud(
+        self,
+        job_id: str,
+        config: ServerConfig,
+    ) -> bool:
+        """Upload the finished single file or uncompressed album ZIP to S3/R2/B2.
+
+        Sets job.cloud_download_url and job.cloud_filename on success.
+        """
+        if not (config.cloud_mode and self._storage and self._current_token):
+            return False
+
+        job = self.jobs.get(job_id)
+        if not job:
+            return False
+
+        entries, filename, is_zip = inspect_job_archive(
+            job, self._job_temp_dirs.get(job_id), config
+        )
+        if not entries:
+            return False
+
+        object_key = self._storage.object_key(
+            user_token=self._current_token,
+            job_id=job_id,
+            filename=filename,
+        )
+
+        if not is_zip:
+            self._storage.upload_file(entries[0][1], object_key)
+        else:
+            temp_dir = self._job_temp_dirs.get(job_id)
+            if temp_dir and Path(temp_dir).is_dir():
+                zip_path = Path(temp_dir) / f"__cloud_bundle_{job_id}.zip"
+            else:
+                fd, tmp_name = tempfile.mkstemp(prefix=f"amdlxd_{job_id}_", suffix=".zip")
+                os.close(fd)
+                zip_path = Path(tmp_name)
+            try:
+                with zipfile.ZipFile(
+                    zip_path,
+                    mode="w",
+                    compression=zipfile.ZIP_STORED,
+                    allowZip64=True,
+                ) as zf:
+                    for arcname, disk_path in entries:
+                        zf.write(disk_path, arcname=arcname)
+                self._storage.upload_file(zip_path, object_key)
+            finally:
+                zip_path.unlink(missing_ok=True)
+
+        job.cloud_download_url = self._storage.get_signed_url(
+            object_key,
+            filename=filename,
+        )
+        job.cloud_filename = filename
+        logger.info("Job %s uploaded cloud bundle '%s' (%s)", job_id, filename, "zip" if is_zip else "single")
+        return True
 
     async def _verify_and_finalize_track(
         self,
@@ -1560,11 +1610,9 @@ class DownloadManager:
             )
             # Record finish time for stale eviction
             self._job_finish_times[job_id] = time.time()
-            # Only clean up immediately if files were actually uploaded to R2
-            # (cloud_mode ON *and* storage client available).
-            # If cloud_mode is on but R2 credentials are missing, files stay
-            # on local disk and the frontend still needs to fetch them.
-            if config.cloud_mode and self._storage:
+            # Only clean up immediately if the final file/archive was actually
+            # uploaded to cloud storage; otherwise keep local files for fallback streaming.
+            if config.cloud_mode and self._storage and job.cloud_download_url:
                 self._cleanup_job(job_id)
 
     async def _process_job_inner(
@@ -1764,6 +1812,17 @@ class DownloadManager:
                     has_errors = any(
                         t.stage == DownloadStage.ERROR for t in job.tracks
                     )
+                    if config.cloud_mode and self._storage and self._current_token:
+                        try:
+                            await asyncio.to_thread(
+                                self._upload_job_archive_to_cloud, job_id, config
+                            )
+                        except Exception as e:
+                            logger.warning(
+                                "Cloud upload failed for job %s (falling back to direct VM streaming): %s",
+                                job_id,
+                                e,
+                            )
                     job.stage = DownloadStage.DONE
                     if has_errors:
                         job.error_message = "Completed with errors"
@@ -1775,8 +1834,8 @@ class DownloadManager:
                             logger.warning(f"Failed to package latest download file for job {job_id}: {e}")
             await self._broadcast_job(job)
 
-            # Schedule cleanup after 15 minutes unless external R2 storage already cleaned local files
-            if not (config.cloud_mode and self._storage):
+            # Schedule cleanup after 15 minutes unless cloud upload already succeeded
+            if not (config.cloud_mode and self._storage and job.cloud_download_url):
                 asyncio.get_running_loop().call_later(
                     900,  # 15 minutes
                     lambda jid=job_id: self._cleanup_job(jid),
@@ -2039,19 +2098,6 @@ class DownloadManager:
                 if out_path.exists() and out_path.stat().st_size > 0:
                     job.animated_artwork_paths.append(str(out_path))
                     logger.info("Animated artwork saved: %s (%d bytes)", out_path, out_path.stat().st_size)
-
-                    # Cloud mode: upload to R2
-                    if config.cloud_mode and self._storage and self._current_token:
-                        object_key = self._storage.object_key(
-                            user_token=self._current_token,
-                            job_id=job.job_id,
-                            filename=out_path.name,
-                        )
-                        self._storage.upload_file(str(out_path), object_key)
-                        job.animated_artwork_urls.append(
-                            self._storage.get_signed_url(object_key)
-                        )
-                        out_path.unlink(missing_ok=True)
                 else:
                     logger.warning("ffmpeg produced empty file for %s", name)
 

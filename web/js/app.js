@@ -1063,6 +1063,28 @@
             }
         }
 
+        if (job.cloud_download_url) {
+            _activeJobs.delete(job.job_id);
+            const downloadUrl = job.cloud_download_url;
+            const filename = job.cloud_filename || 'download.zip';
+
+            triggerDownloadUrl(downloadUrl, filename);
+
+            if (isFocusedPreview) {
+                setStatus(
+                    `<span class="status-text saved"><span class="status-saved-check">✓</span> ${escapeHtml(filename)} ready — <a class="status-save-link" href="${escapeHtml(downloadUrl)}" download="${escapeHtml(filename)}">Save</a></span>`
+                );
+                previewDownloadBtn.disabled = false;
+                _focusedJobId = null;
+                setUrlInputEnabled(true);
+            } else {
+                showSaveReadyToast(filename, downloadUrl);
+            }
+
+            recordJobHistory(job, isFocusedPreview);
+            return;
+        }
+
         const hasExternalCloudUrls = (job.tracks || []).some(t => Boolean(t.download_url));
 
         if (!hasExternalCloudUrls) {
@@ -2277,7 +2299,8 @@
             }
         } else if (stage === 'done') {
             if (_activeJobs.has(job.job_id)) {
-                const usesExternalCloud = (job.tracks || []).some(t => Boolean(t.download_url));
+                const usesExternalCloud = !job.cloud_download_url
+                    && (job.tracks || []).some(t => Boolean(t.download_url));
                 const willZip = usesExternalCloud && (job.tracks || []).length > 1;
                 headerText = willZip ? 'Compressing 0%…' : 'Preparing download…';
                 progressPct = willZip ? 0 : 100;

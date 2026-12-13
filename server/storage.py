@@ -10,6 +10,8 @@ from pathlib import Path
 import boto3
 from botocore.config import Config
 
+from .streaming_zip import build_content_disposition
+
 logger = logging.getLogger(__name__)
 
 
@@ -40,11 +42,19 @@ class CloudStorage:
         logger.info(f"Uploaded {local_path} → s3://{self.bucket}/{object_key}")
         return object_key
 
-    def get_signed_url(self, object_key: str, expires: int = 3600) -> str:
+    def get_signed_url(
+        self,
+        object_key: str,
+        expires: int = 3600,
+        filename: str | None = None,
+    ) -> str:
         """Generate a pre-signed download URL (default 1 hour expiry)."""
+        params: dict[str, str] = {"Bucket": self.bucket, "Key": object_key}
+        if filename:
+            params["ResponseContentDisposition"] = build_content_disposition(filename)
         url = self.s3.generate_presigned_url(
             "get_object",
-            Params={"Bucket": self.bucket, "Key": object_key},
+            Params=params,
             ExpiresIn=expires,
         )
         return url

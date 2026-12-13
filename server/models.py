@@ -78,6 +78,8 @@ class DownloadJob(BaseModel):
     selected_tracks: list[int] | None = None
     last_active_time: float | None = None
     queue_position: int | None = None   # 1-based position while waiting for a slot; None once running/terminal
+    cloud_download_url: str | None = None
+    cloud_filename: str | None = None
 
 
 # ── Preview ──────────────────────────────────────────────────────────────────
