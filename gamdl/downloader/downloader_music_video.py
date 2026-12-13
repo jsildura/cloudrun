@@ -382,6 +382,10 @@ class AppleMusicMusicVideoDownloader(AppleMusicBaseDownloader):
             self.resolution,
             audio_preference=self.audio_preference,
         )
+        if download_item.stream_info is None:
+            raise ValueError(
+                "No compatible video or audio stream found for this music video."
+            )
 
         download_item.decryption_key = await self.get_decryption_key(
             download_item.stream_info,

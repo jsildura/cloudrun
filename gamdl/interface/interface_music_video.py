@@ -186,8 +186,23 @@ class AppleMusicMusicVideoInterface(AppleMusicInterface):
         playlist_results = []
         for codec_index, codec in enumerate(codec_priority):
             for playlist in video_playlists:
-                if playlist.stream_info.codecs.startswith(codec.fourcc()):
+                codecs_str = (playlist.stream_info.codecs or "") if playlist.stream_info else ""
+                if codecs_str.startswith(codec.fourcc()):
                     playlist_results.append((codec_index, playlist))
+
+        if not playlist_results and video_playlists:
+            fallback_candidates = [
+                (len(codec_priority), playlist)
+                for playlist in video_playlists
+                if playlist.stream_info and playlist.stream_info.resolution
+            ]
+            if fallback_candidates:
+                requested = [c.value for c in codec_priority]
+                logger.info(
+                    "Requested music video codec(s) %s not available — falling back to available source stream",
+                    requested,
+                )
+                playlist_results = fallback_candidates
 
         if not playlist_results:
             return None
